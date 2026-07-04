@@ -17,7 +17,10 @@ import {
   setPipelineState,
 } from "../../src/db/queries.js";
 import { initSchema } from "../../src/db/schema.js";
-import { resolveLastETSession } from "../../src/ingestors/massive-price-ingestor.js";
+import {
+  previousWeekdayBeforeEtCivil,
+  resolveLastETSession,
+} from "../../src/ingestors/massive-price-ingestor.js";
 
 type SqliteConnection = InstanceType<typeof Database>;
 
@@ -339,7 +342,8 @@ describe("checkQqqLag", () => {
     const now = MONDAY_HEALTHCHECK;
     const expected = resolveLastETSession(now);
     const [y, m, d] = expected.split("-").map(Number);
-    const prior = resolveLastETSession(new Date(Date.UTC(y!, m! - 1, d!, 20, 0, 0)));
+    // Use previousWeekdayBeforeEtCivil to get the trading day before expected
+    const prior = previousWeekdayBeforeEtCivil(new Date(Date.UTC(y!, m! - 1, d!, 12, 0, 0)));
     insertDailyPrices(db, "QQQ", [
       { date: prior, open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 },
     ]);
