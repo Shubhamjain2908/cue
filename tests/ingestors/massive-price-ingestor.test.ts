@@ -65,9 +65,10 @@ describe("previousWeekdayBeforeEtCivil", () => {
     expect(previousWeekdayBeforeEtCivil(now)).toBe("2026-05-25");
   });
 
-  it("maps Sunday ET civil date to the prior Friday session", () => {
+  it("maps Sunday ET civil date to the Thursday before the prior Friday session", () => {
+    // T+0 on Sunday = Friday May 22. Trading day before that = Thursday May 21.
     const now = new Date("2026-05-24T12:00:00-04:00");
-    expect(previousWeekdayBeforeEtCivil(now)).toBe("2026-05-22");
+    expect(previousWeekdayBeforeEtCivil(now)).toBe("2026-05-21");
   });
 });
 
