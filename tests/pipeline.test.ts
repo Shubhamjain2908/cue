@@ -74,8 +74,9 @@ describe("stepsForMode", () => {
     expect(stepsForMode("rebalance").map((s) => s.name)).toEqual([
       "ingest",
       "adjust-splits",
-      "enrich-fundamentals",
       "screen",
+      "enrich-fundamentals",
+      "quality-snapshot",
       "enrich",
       "brief",
     ]);
@@ -176,8 +177,9 @@ describe("runPipelineWithSteps", () => {
     expect(scripts).toEqual([
       "ingest",
       "adjust-splits",
-      "enrich-fundamentals",
       "screen",
+      "enrich-fundamentals",
+      "quality-snapshot",
       "enrich",
       "brief",
     ]);
@@ -266,8 +268,9 @@ describe("runPipeline", () => {
     expect(scripts).toEqual([
       "ingest",
       "adjust-splits",
-      "enrich-fundamentals",
       "screen",
+      "enrich-fundamentals",
+      "quality-snapshot",
       "enrich",
       "brief",
     ]);
