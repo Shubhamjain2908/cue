@@ -248,10 +248,26 @@ export function listBuySignalsReadyToAlert(db: CueDatabase): BuyAlertPendingRow[
       e.sector AS sector,
       e.confidence AS confidence,
       COALESCE(e.status, 'OK') AS enrichmentStatus,
-      CAST(json_extract(fc.payload_json, '$.quality.financialHealthScore') AS REAL) AS qualityScore
+      CAST(
+        COALESCE(
+          json_extract(fc.payload_json, '$.quality.financialHealthScore'),
+          (SELECT json_extract(fc_q.payload_json, '$.quality.financialHealthScore')
+           FROM fundamentals_cache fc_q
+           WHERE fc_q.ticker = s.ticker
+             AND json_extract(fc_q.payload_json, '$.quality.financialHealthScore') IS NOT NULL
+           ORDER BY fc_q.as_of_date DESC
+           LIMIT 1)
+        )
+        AS REAL
+      ) AS qualityScore
     FROM signals s
     LEFT JOIN enrichments e ON e.signal_id = s.id
-    LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker AND fc.as_of_date = s.date
+    LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker
+      AND fc.as_of_date = (
+        SELECT MAX(fc2.as_of_date)
+        FROM fundamentals_cache fc2
+        WHERE fc2.ticker = s.ticker AND fc2.as_of_date <= s.date
+      )
     WHERE s.signal = 'BUY' AND s.alerted = 0
     ORDER BY s.date ASC, s.ticker ASC
   `);
@@ -325,10 +341,26 @@ export function listWatchlistSignalsForBriefing(
       e.rationale AS rationale,
       e.earnings_flag AS earningsFlag,
       e.earnings_date AS earningsDate,
-      CAST(json_extract(fc.payload_json, '$.quality.financialHealthScore') AS REAL) AS qualityScore
+      CAST(
+        COALESCE(
+          json_extract(fc.payload_json, '$.quality.financialHealthScore'),
+          (SELECT json_extract(fc_q.payload_json, '$.quality.financialHealthScore')
+           FROM fundamentals_cache fc_q
+           WHERE fc_q.ticker = s.ticker
+             AND json_extract(fc_q.payload_json, '$.quality.financialHealthScore') IS NOT NULL
+           ORDER BY fc_q.as_of_date DESC
+           LIMIT 1)
+        )
+        AS REAL
+      ) AS qualityScore
     FROM signals s
     LEFT JOIN enrichments e ON e.signal_id = s.id
-    LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker AND fc.as_of_date = s.date
+    LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker
+      AND fc.as_of_date = (
+        SELECT MAX(fc2.as_of_date)
+        FROM fundamentals_cache fc2
+        WHERE fc2.ticker = s.ticker AND fc2.as_of_date <= s.date
+      )
     WHERE s.signal = 'WATCHLIST'
       AND s.date = @asOf
       AND s.alerted = 0
@@ -454,7 +486,7 @@ const EMPTY_LIVE_PERFORMANCE_SUMMARY: LivePerformanceSummary = {
   best_trade_pct: null,
 };
 
-/** Closed live trades with valid exit prices — overall P&L stats. */
+/** Closed live trades with valid exit prices — overall P&L stats (excludes MANUAL + REBALANCE_DROP). */
 export function getLivePerformanceSummary(db: CueDatabase): LivePerformanceSummary {
   const row = db
     .prepare(
@@ -471,6 +503,34 @@ export function getLivePerformanceSummary(db: CueDatabase): LivePerformanceSumma
         AND exit_price IS NOT NULL
         AND exit_price > 0
         AND exit_reason NOT IN ('MANUAL', 'REBALANCE_DROP')
+        AND exit_date > entry_date
+    `,
+    )
+    .get() as LivePerformanceSummary | undefined;
+
+  if (!row || row.closed_trades === 0) {
+    return EMPTY_LIVE_PERFORMANCE_SUMMARY;
+  }
+  return row;
+}
+
+/** Closed live trades — overall P&L stats including REBALANCE_DROP (excludes MANUAL only). */
+export function getLivePerformanceSummaryAll(db: CueDatabase): LivePerformanceSummary {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        COUNT(*) AS closed_trades,
+        ROUND(AVG((exit_price - entry_price) / entry_price * 100), 2) AS avg_pnl_pct,
+        ROUND(100.0 * SUM(CASE WHEN exit_price > entry_price THEN 1 ELSE 0 END)
+              / COUNT(*), 1) AS win_rate_pct,
+        ROUND(MIN((exit_price - entry_price) / entry_price * 100), 2) AS worst_trade_pct,
+        ROUND(MAX((exit_price - entry_price) / entry_price * 100), 2) AS best_trade_pct
+      FROM positions
+      WHERE status != 'OPEN'
+        AND exit_price IS NOT NULL
+        AND exit_price > 0
+        AND exit_reason != 'MANUAL'
         AND exit_date > entry_date
     `,
     )
@@ -541,6 +601,8 @@ export interface DashboardPayload {
   backtest_summary: BacktestSummary | null;
   sector_allocation: { sector: string; count: number }[];
   live_performance_summary: LivePerformanceSummary;
+  /** Overall P&L stats including REBALANCE_DROP exits (excludes MANUAL only). */
+  live_performance_summary_all: LivePerformanceSummary;
   live_performance_by_confidence: LivePerformanceByConfidenceRow[];
   live_performance_by_exit_reason: LivePerformanceByExitReasonRow[];
 }
@@ -616,11 +678,22 @@ export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload
         s.alerted_at AS alerted_at,
         s.momentum_rank AS momentum_rank,
         s.momentum_12_1_return AS momentum_12_1_return,
-        e.sentiment AS sentiment,
+        COALESCE(e.sentiment, closed.buy_sentiment) AS sentiment,
         e.rationale AS rationale,
-        e.sector AS sector,
+        COALESCE(e.sector, closed.buy_sector) AS sector,
         COALESCE(e.status, 'OK') AS enrichmentStatus,
-        CAST(json_extract(fc.payload_json, '$.quality.financialHealthScore') AS REAL) AS qualityScore,
+        CAST(
+          COALESCE(
+            json_extract(fc.payload_json, '$.quality.financialHealthScore'),
+            (SELECT json_extract(fc_q.payload_json, '$.quality.financialHealthScore')
+             FROM fundamentals_cache fc_q
+             WHERE fc_q.ticker = s.ticker
+               AND json_extract(fc_q.payload_json, '$.quality.financialHealthScore') IS NOT NULL
+             ORDER BY fc_q.as_of_date DESC
+             LIMIT 1)
+          )
+          AS REAL
+        ) AS qualityScore,
         closed.exit_reason AS exit_reason,
         CASE
           WHEN closed.entry_price IS NOT NULL AND closed.entry_price > 0
@@ -630,12 +703,20 @@ export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload
       FROM signals s
       LEFT JOIN enrichments e ON e.signal_id = s.id
       LEFT JOIN (
-        SELECT p.exit_date, p.exit_reason, p.entry_price, bs.ticker
+        SELECT p.exit_date, p.exit_reason, p.entry_price, bs.ticker,
+               be.sector AS buy_sector,
+               be.sentiment AS buy_sentiment
         FROM positions p
         JOIN signals bs ON bs.id = p.signal_id
+        LEFT JOIN enrichments be ON be.signal_id = bs.id
         WHERE p.status != 'OPEN'
       ) closed ON s.signal = 'SELL' AND closed.ticker = s.ticker AND closed.exit_date = s.date
-      LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker AND fc.as_of_date = s.date
+      LEFT JOIN fundamentals_cache fc ON fc.ticker = s.ticker
+        AND fc.as_of_date = (
+          SELECT MAX(fc2.as_of_date)
+          FROM fundamentals_cache fc2
+          WHERE fc2.ticker = s.ticker AND fc2.as_of_date <= s.date
+        )
       WHERE s.signal IN ('BUY', 'SELL')
       ORDER BY s.date DESC
       LIMIT 20
@@ -687,6 +768,7 @@ export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload
       backtest_summary,
       sector_allocation,
       live_performance_summary: getLivePerformanceSummary(db),
+      live_performance_summary_all: getLivePerformanceSummaryAll(db),
       live_performance_by_confidence: getLivePerformanceByConfidence(db),
       live_performance_by_exit_reason: getLivePerformanceByExitReason(db),
     };
