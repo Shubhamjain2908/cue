@@ -134,9 +134,13 @@ export async function runEnrichment(
           `SELECT CAST(json_extract(payload_json, '$.quality.financialHealthScore') AS REAL) AS score,
                   json_extract(payload_json, '$.quality.subscores') AS subscores,
                   json_extract(payload_json, '$.quality.flags') AS flags
-           FROM fundamentals_cache WHERE ticker = ? AND as_of_date = ?`,
+           FROM fundamentals_cache
+           WHERE ticker = ?
+             AND json_extract(payload_json, '$.quality.financialHealthScore') IS NOT NULL
+           ORDER BY as_of_date DESC
+           LIMIT 1`,
         )
-        .get(row.ticker, row.date) as
+        .get(row.ticker) as
         | { score: number | null; subscores: string | null; flags: string | null }
         | undefined;
       if (qcRow && qcRow.score !== null && qcRow.subscores !== null) {

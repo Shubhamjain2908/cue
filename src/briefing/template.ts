@@ -297,6 +297,7 @@ export function renderHtml(payload: DashboardPayload): string {
     // Live Performance
     const exitReasonLabel = r => ({ TRAILING_STOP: 'Trailing stop', REBALANCE_DROP: 'Rebalance drop', MAX_HOLD: 'Max hold', MANUAL: 'Manual', TIME_EXIT: 'Max hold' })[r] ?? (r ?? '—');
     const lp = d.live_performance_summary;
+    const lpAll = d.live_performance_summary_all;
     const lpConf = d.live_performance_by_confidence;
     const lpExit = d.live_performance_by_exit_reason;
     const fmtPct = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
@@ -307,21 +308,27 @@ export function renderHtml(payload: DashboardPayload): string {
     const btExpRef = btRef ? '+' + (btRef.expectancy * 100).toFixed(2) + '%' : '—';
     const btWinRef = btRef ? (btRef.win_rate * 100).toFixed(1) + '%' : '—';
 
+    function fmtPerfTable(label, data, isPrimary) {
+      if (data.closed_trades === 0) return '';
+      const cls = isPrimary ? '' : ' style="opacity:0.8"';
+      return '<h3 style="font-size:0.9rem;font-weight:600;margin:' + (isPrimary ? '0 0 12px' : '20px 0 12px') + '"' + cls + '>' + label + '</h3>' +
+        '<table' + cls + '><thead><tr><th>Metric</th><th>Live</th><th>Backtest (ref)</th></tr></thead><tbody>' +
+        '<tr><td>Closed trades</td><td>' + data.closed_trades + '</td><td>' + (isPrimary && btRef ? btRef.total_trades : '—') + '</td></tr>' +
+        '<tr><td>Expectancy</td><td>' + fmtPct(data.avg_pnl_pct) + '</td><td>' + (isPrimary ? btExpRef : '—') + '</td></tr>' +
+        '<tr><td>Win rate</td><td>' + fmtWinRate(data.win_rate_pct) + '</td><td>' + (isPrimary ? btWinRef : '—') + '</td></tr>' +
+        '<tr><td>Worst trade</td><td>' + fmtPctPlain(data.worst_trade_pct) + '</td><td>—</td></tr>' +
+        '<tr><td>Best trade</td><td>' + fmtPctPlain(data.best_trade_pct) + '</td><td>—</td></tr>' +
+        '</tbody></table>';
+    }
+
     let livePerfHtml;
-    if (lp.closed_trades === 0) {
+    if (lp.closed_trades === 0 && lpAll.closed_trades === 0) {
       livePerfHtml =
-        '<p style="color:var(--muted);margin:0">No stop-quality exits recorded yet (rotation drops shown below).</p>' +
+        '<p style="color:var(--muted);margin:0">No trades closed yet.</p>' +
         formatBacktestRef(btRef);
     } else {
-      livePerfHtml =
-        '<h3 style="font-size:0.9rem;font-weight:600;margin:0 0 12px">Overall (excludes rotation drops)</h3>' +
-        '<table><thead><tr><th>Metric</th><th>Live</th><th>Backtest (ref)</th></tr></thead><tbody>' +
-        '<tr><td>Closed trades</td><td>' + lp.closed_trades + '</td><td>' + (btRef ? btRef.total_trades : '—') + '</td></tr>' +
-        '<tr><td>Expectancy</td><td>' + fmtPct(lp.avg_pnl_pct) + '</td><td>' + btExpRef + '</td></tr>' +
-        '<tr><td>Win rate</td><td>' + fmtWinRate(lp.win_rate_pct) + '</td><td>' + btWinRef + '</td></tr>' +
-        '<tr><td>Worst trade</td><td>' + fmtPctPlain(lp.worst_trade_pct) + '</td><td>—</td></tr>' +
-        '<tr><td>Best trade</td><td>' + fmtPctPlain(lp.best_trade_pct) + '</td><td>—</td></tr>' +
-        '</tbody></table>';
+      livePerfHtml = fmtPerfTable('Overall (excludes rotation drops)', lp, true);
+      livePerfHtml += fmtPerfTable('Overall (incl. rotation drops)', lpAll, false);
 
       livePerfHtml += '<h3 style="font-size:0.9rem;font-weight:600;margin:20px 0 12px">P&amp;L by confidence tier</h3>';
       if (lpConf.length === 0) {
@@ -351,32 +358,32 @@ export function renderHtml(payload: DashboardPayload): string {
     const qualityColor = q => q == null ? '' : q >= 7 ? 'var(--green)' : q >= 4 ? 'var(--amber)' : 'var(--red)';
     const qualityBadge = q => q == null ? '—'
       : '<span style="color:' + qualityColor(q) + ';font-weight:600">' + q.toFixed(1) + '</span>';
-    document.getElementById('signals-body').innerHTML = d.recent_signals.map(s => {
-      let sectorCell, sentimentCell, rationaleCell;
-      if (s.signal_type === 'SELL') {
-        const pnl = s.pnl_pct;
-        const pnlStr = pnl == null ? '—' : (pnl >= 0 ? '+' : '') + pnl.toFixed(2) + '%';
-        const pnlColor = pnl == null ? 'var(--muted)' : pnl >= 0 ? 'var(--green)' : 'var(--red)';
-        const rat = s.rationale ?? '';
-        sectorCell = s.sector ?? '—';
-        sentimentCell = '<span style="color:' + sentimentColor(s.sentiment) + '">' + (s.sentiment ?? '—') + '</span>';
-        if (s.enrichmentStatus !== 'OK') {
-          rationaleCell = '<em style="color:var(--amber)">Enrichment unavailable (' + s.enrichmentStatus + ')</em>';
-        } else {
-          rationaleCell = rat.length === 0 ? '—'
-            : '<span title="' + rat.replace(/"/g, '&quot;') + '" style="cursor:help">' + rat + '</span>';
-        }
+    function sectorDisplay(s) { return s.sector ?? '—'; }
+    function sentimentDisplay(s) {
+      if (s.sentiment) {
+        return '<span style="color:' + sentimentColor(s.sentiment) + '">' + s.sentiment + '</span>';
       }
+      return '—';
+    }
+    function rationaleDisplay(s) {
+      if (s.enrichmentStatus !== 'OK') {
+        return '<em style="color:var(--amber)">Enrichment unavailable (' + s.enrichmentStatus + ')</em>';
+      }
+      const rat = s.rationale ?? '';
+      if (rat.length === 0) return '—';
+      return '<span title="' + rat.replace(/"/g, '&quot;') + '" style="cursor:help">' + rat + '</span>';
+    }
+    document.getElementById('signals-body').innerHTML = d.recent_signals.map(s => {
       return (
         '<tr>' +
         '<td>' + s.signal_date + '</td>' +
         '<td style="color:var(--muted);font-size:12px">' + (s.alerted_at ? s.alerted_at.slice(0, 10) : '—') + '</td>' +
         '<td class="ticker">' + s.ticker + '</td>' +
         '<td><span class="badge ' + (s.signal_type === 'BUY' ? 'badge-green' : 'badge-red') + '">' + s.signal_type + '</span></td>' +
-        '<td>' + sectorCell + '</td>' +
+        '<td>' + sectorDisplay(s) + '</td>' +
         '<td>' + qualityBadge(s.qualityScore) + '</td>' +
-        '<td>' + sentimentCell + '</td>' +
-        '<td class="rationale-cell">' + rationaleCell + '</td>' +
+        '<td>' + sentimentDisplay(s) + '</td>' +
+        '<td class="rationale-cell">' + rationaleDisplay(s) + '</td>' +
         '</tr>'
       );
     }).join('');
