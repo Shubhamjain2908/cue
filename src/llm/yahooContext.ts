@@ -383,6 +383,7 @@ export async function fetchYahooEnrichmentDto(
     const marketCap =
       typeof qs.summaryDetail?.marketCap === "number" ? qs.summaryDetail.marketCap : null;
     const financials = extractFinancialsFromQuoteSummary(qs);
+
     profile = {
       ticker: safe,
       fetchedAt: nowMs,
@@ -391,6 +392,41 @@ export async function fetchYahooEnrichmentDto(
       financials,
     };
     writeJsonCache(profPath, root, profile);
+  }
+
+  // Phase 1: compute priceToSales from fundamentalsTimeSeries (Yahoo
+  // quoteSummary financialData does not return priceToSalesTrailing12Months).
+  // Best-effort; non-critical if the call fails. Runs on both fresh fetches
+  // and cache hits when P/S is still null (backfills existing cached profiles
+  // that were written before this code existed).
+  if (
+    profile.financials?.priceToSalesTrailing12Months === null &&
+    profile.marketCap !== null &&
+    profile.marketCap > 0
+  ) {
+    try {
+      const tsResult = await yf.fundamentalsTimeSeries(ticker, {
+        type: "annual",
+        module: "financials",
+        period1: "2023-01-01",
+        period2: formatIsoDate(new Date(nowMs)),
+      });
+      if (Array.isArray(tsResult) && tsResult.length > 0) {
+        // fundamentalsTimeSeries returns {totalRevenue: number} — plain
+        // numbers, not {raw, fmt} objects (confirmed by testing).
+        const latest = tsResult[0] as Record<string, unknown>;
+        const rawRevenue = latest.totalRevenue;
+        if (typeof rawRevenue === "number" && Number.isFinite(rawRevenue) && rawRevenue > 0) {
+          const computedPs = profile.marketCap / rawRevenue;
+          profile.financials!.priceToSalesTrailing12Months = computedPs;
+          // Update the cached profile so subsequent calls skip this work.
+          writeJsonCache(profPath, root, profile);
+        }
+      }
+    } catch {
+      // Best-effort only; failures are non-critical. The profile will be
+      // re-fetched on the next Sunday pipeline (7-day TTL).
+    }
   }
 
   const financials = profile.financials ?? {
