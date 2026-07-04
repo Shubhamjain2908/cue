@@ -6,7 +6,6 @@ import axios from "axios";
 import winston from "winston";
 
 import {
-  formatEtYmd,
   getEtCalendarParts,
   weekdayUtcForNyCalendarDate,
 } from "../config/cue-timezone.js";
@@ -146,10 +145,16 @@ function markT1IngestStaleness(db: CueDatabase, t1Date: string): void {
   }
 }
 
-/** ET civil date one calendar day before `now`, then latest Mon–Fri on or before that day. */
+/**
+ * Trading day immediately before `currentEtWeekdaySession(now)`.
+ * Goes back one calendar day from the resolved T+0 session rather than from `now`.
+ * This prevents T-1 resolving to the same date as T+0 when `now` falls on a weekend
+ * (e.g. Saturday → T+0 = Friday, going back 1 from `now` lands on the same Friday).
+ */
 function previousWeekdayBeforeEtCivil(now: Date): string {
-  const [ey, em, ed] = formatEtYmd(now).split("-").map(Number);
-  const civil = new Date(Date.UTC(ey!, em! - 1, ed!, 12, 0, 0));
+  const t0 = currentEtWeekdaySession(now);
+  const [y, m, d] = t0.split("-").map(Number);
+  const civil = new Date(Date.UTC(y!, m! - 1, d!, 12, 0, 0));
   civil.setUTCDate(civil.getUTCDate() - 1);
   const resolved = latestWeekdayOnOrBeforeEtCivil(
     civil.getUTCFullYear(),
@@ -731,7 +736,7 @@ export async function runFetcher(argv?: readonly string[]): Promise<void> {
 
 /** Last completed US equity session date expected in `daily_prices` after ingest (ET). */
 export function resolveLastETSession(now: Date = new Date()): string {
-  return previousWeekdayBeforeEtCivil(now);
+  return currentEtWeekdaySession(now);
 }
 
 export {
