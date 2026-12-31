@@ -358,18 +358,39 @@ function insertGroupedSessionRows(input: {
   logger: winston.Logger;
   /** When false, insert matched rows even if below 80% universe quorum (historical backfill). */
   requireQuorum?: boolean;
+  /** Symbols counted toward quorum (distinct universe symbols). Defaults to `tickerMask`. */
+  quorumTickers?: ReadonlySet<string>;
+  /** Tickers that must be present before a primary write (e.g. QQQ + open holdings). */
+  requiredTickers?: ReadonlySet<string>;
 }): void {
-  const { db, sessionDate, tickerMask, expectedMaskCount, rows, logger } = input;
+  const { db, sessionDate, tickerMask, rows, logger } = input;
   const requireQuorum = input.requireQuorum !== false;
+  const quorumSet = input.quorumTickers ?? tickerMask;
+  const expectedMaskCount = input.quorumTickers !== undefined ? quorumSet.size : input.expectedMaskCount;
 
   const matched = rows.filter((r) => tickerMask.has(r.T.toUpperCase()));
+  const presentTickers = new Set(matched.map((r) => r.T.toUpperCase()));
+  // Distinct universe symbols only: duplicate rows or held-only names must not inflate quorum.
+  const matchedQuorumCount = [...presentTickers].filter((t) => quorumSet.has(t)).length;
   const quorum = expectedMaskCount * QUORUM_THRESHOLD;
-  if (requireQuorum && matched.length < quorum) {
+  if (requireQuorum && matchedQuorumCount < quorum) {
     logger.warn(
-      `Partial data anomaly: expected at least ${String(Math.ceil(quorum))} universe matches for ${sessionDate}, found ${String(matched.length)}. Aborting transactional commit.`,
-      { sessionDate, expectedMaskCount, matchedCount: matched.length },
+      `Partial data anomaly: expected at least ${String(Math.ceil(quorum))} universe matches for ${sessionDate}, found ${String(matchedQuorumCount)}. Aborting transactional commit.`,
+      { sessionDate, expectedMaskCount, matchedCount: matchedQuorumCount },
     );
     throw new Error("Ingestion aborted: Massive grouped payload is incomplete.");
+  }
+  if (requireQuorum && input.requiredTickers !== undefined) {
+    const missing = [...input.requiredTickers]
+      .map((t) => t.toUpperCase())
+      .filter((t) => !presentTickers.has(t))
+      .sort();
+    if (missing.length > 0) {
+      logger.warn(
+        `Missing required tickers for ${sessionDate}: ${missing.join(", ")}. Aborting transactional commit.`,
+      );
+      throw new Error(`Ingestion aborted: missing required tickers: ${missing.join(", ")}`);
+    }
   }
   if (!requireQuorum && matched.length === 0) {
     logger.info(`Grouped ingest: 0 universe matches for ${sessionDate}; skipping.`);
@@ -401,6 +422,20 @@ function insertGroupedSessionRows(input: {
   logger.info(`Grouped ingest: wrote ${String(matched.length)} rows for ${sessionDate}.`);
 }
 
+/** Distinct tickers with OPEN positions (join positions → signals). */
+function listOpenPositionTickers(db: CueDatabase): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT s.ticker AS ticker
+       FROM positions p
+       INNER JOIN signals s ON s.id = p.signal_id
+       WHERE p.status = 'OPEN'
+       ORDER BY s.ticker ASC`,
+    )
+    .all() as { ticker: string }[];
+  return rows.map((row) => row.ticker.toUpperCase());
+}
+
 async function run(argv: readonly string[] = process.argv): Promise<void> {
   const config = getConfig();
   const logger = createLogger();
@@ -423,14 +458,26 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
     });
   }
 
-  const tickersForMask =
-    singleTicker !== undefined ? [singleTicker.toUpperCase()] : [...universe, "QQQ"];
-
-  const tickerMask = new Set(tickersForMask.map((t) => t.toUpperCase()));
-  const expectedMaskCount = tickerMask.size;
-
   const db = openCueDb(config.DB_PATH);
   try {
+    const heldTickers = listOpenPositionTickers(db);
+    const universeMask = new Set([...universe, "QQQ"].map((t) => t.toUpperCase()));
+    const singleTickerUpper = singleTicker?.toUpperCase();
+    // Include open holdings (even outside the universe) so their bars are ingested.
+    const tickersForMask =
+      singleTickerUpper !== undefined
+        ? [singleTickerUpper]
+        : [...new Set([...universeMask, ...heldTickers])];
+
+    const tickerMask = new Set(tickersForMask.map((t) => t.toUpperCase()));
+    const expectedMaskCount = tickerMask.size;
+    // Quorum counts distinct universe symbols only; required = QQQ + open holdings.
+    const quorumTickers = singleTickerUpper !== undefined ? tickerMask : universeMask;
+    const requiredTickers =
+      singleTickerUpper !== undefined
+        ? undefined
+        : new Set(["QQQ", ...heldTickers]);
+
     const tickersUpper = [...tickerMask];
     const resolved = await resolveSessionDateAndResults({
       db,
@@ -454,6 +501,8 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
       expectedMaskCount,
       rows: resolved.results,
       logger,
+      quorumTickers,
+      requiredTickers,
     });
 
     // Auto-backfill any gaps within the last 5 weekdays (handles transition day,
@@ -531,44 +580,53 @@ async function resolveSessionDateAndResults(input: {
     return { sessionDate: explicitDate, results };
   }
 
-  const t0 = currentEtWeekdaySession(now);
-  const t1 = previousWeekdayBeforeEtCivil(now);
-
-  if (!force && isDbCurrentForSession(db, tickersUpper, t0)) {
-    setPipelineState(db, "last_ingest_was_stale", "0");
-    logger.info("daily_prices already current for T+0; skipping Massive API", {
-      sessionDate: t0,
-      tickerCount: tickersUpper.length,
-    });
-    return null;
+  // Weekday estimate, not an exchange calendar: try the newest 3 ET weekdays
+  // (T+0, T-1, T-2). Holidays/empty responses skip to the next older candidate.
+  const candidates = recentEtWeekdays(now, 3);
+  const primary = candidates[0];
+  if (primary === undefined) {
+    throw new Error("ingest: could not resolve any recent ET weekday session");
   }
 
-  try {
-    const t0Results = await fetchBars({ apiKey, dateString: t0 });
-    if (t0Results.length > 0) {
-      setPipelineState(db, "last_ingest_was_stale", "0");
-      logger.info("ingest: using T+0 session", { sessionDate: t0 });
-      return { sessionDate: t0, results: t0Results };
+  for (const candidate of candidates) {
+    const isPrimary = candidate === primary;
+
+    if (!force && isDbCurrentForSession(db, tickersUpper, candidate)) {
+      if (isPrimary) {
+        setPipelineState(db, "last_ingest_was_stale", "0");
+      } else {
+        markT1IngestStaleness(db, candidate);
+      }
+      logger.info(
+        `daily_prices already current for ${isPrimary ? "T+0" : "fallback"} session; skipping Massive API`,
+        { sessionDate: candidate, tickerCount: tickersUpper.length },
+      );
+      return null;
     }
-    logger.info(`ingest: T+0 (${t0}) returned 0 bars; falling back to T-1`);
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logger.warn(`ingest: T+0 (${t0}) fetch failed; falling back to T-1: ${msg}`);
+
+    try {
+      const results = await fetchBars({ apiKey, dateString: candidate });
+      if (results.length > 0) {
+        if (isPrimary) {
+          setPipelineState(db, "last_ingest_was_stale", "0");
+          logger.info("ingest: using T+0 session", { sessionDate: candidate });
+        } else {
+          markT1IngestStaleness(db, candidate);
+          logger.info("ingest: using fallback session", { sessionDate: candidate });
+        }
+        return { sessionDate: candidate, results };
+      }
+      logger.info(`ingest: ${candidate} returned 0 bars; trying older weekday`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn(`ingest: ${candidate} fetch failed; trying older weekday: ${msg}`);
+    }
   }
 
-  if (!force && isDbCurrentForSession(db, tickersUpper, t1)) {
-    markT1IngestStaleness(db, t1);
-    logger.info("daily_prices already current for T-1; skipping Massive API", {
-      sessionDate: t1,
-      tickerCount: tickersUpper.length,
-    });
-    return null;
-  }
-
-  logger.info("ingest: using T-1 session", { sessionDate: t1 });
-  const results = await fetchBars({ apiKey, dateString: t1 });
-  markT1IngestStaleness(db, t1);
-  return { sessionDate: t1, results };
+  throw new Error(
+    `ingest: no session bars for recent ET weekdays ${candidates.join(", ")} — ` +
+      "check Massive API availability/credentials or pass --date explicitly",
+  );
 }
 
 /** Mon–Fri ISO dates from `start` through `end` inclusive (UTC calendar walk). */

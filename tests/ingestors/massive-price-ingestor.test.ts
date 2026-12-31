@@ -7,6 +7,7 @@ import { getPipelineState, insertDailyPrices } from "../../src/db/queries.js";
 import { initSchema } from "../../src/db/schema.js";
 import {
   fetchGroupedDaily,
+  insertGroupedSessionRows,
   previousWeekdayBeforeEtCivil,
   reportUniversePriceCoverage,
   resolveSessionDateAndResults,
@@ -221,6 +222,191 @@ describe("resolveSessionDateAndResults staleness", () => {
     expect(resolved?.sessionDate).toBe(t1);
     expect(resolved?.results).toHaveLength(1);
     expect(mockGet).toHaveBeenCalledTimes(2);
+    db.close();
+  });
+});
+
+describe("resolveSessionDateAndResults weekday fallback", () => {
+  it("falls back to Thursday when Monday and Good Friday return 0 bars", async () => {
+    const db = openMemoryDb();
+    // Monday 2026-04-06 (after Good Friday 2026-04-03) → candidates Mon, Fri, Thu.
+    const now = new Date("2026-04-06T18:00:00-04:00");
+    const fetchGroupedDailyFn = vi.fn(async ({ dateString }: { dateString: string }) =>
+      dateString === "2026-04-02" ? [sampleBar("QQQ")] : [],
+    );
+
+    const resolved = await resolveSessionDateAndResults({
+      db,
+      apiKey: "key",
+      now,
+      explicitDate: undefined,
+      force: true,
+      tickersUpper: ["QQQ"],
+      logger: silentLogger(),
+      fetchGroupedDailyFn,
+    });
+
+    expect(resolved?.sessionDate).toBe("2026-04-02");
+    expect(resolved?.results).toHaveLength(1);
+    expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(3);
+    expect(getPipelineState(db, "last_ingest_was_stale")).toBe("0");
+    db.close();
+  });
+
+  it("falls back past a Tuesday holiday to Friday and marks stale if that date exists", async () => {
+    const db = openMemoryDb();
+    // Tuesday 2026-05-26 after Memorial Day 2026-05-25 → Fri 2026-05-22.
+    const now = new Date("2026-05-26T08:00:00-04:00");
+    seedDateRow(db, "2026-05-22");
+    const fetchGroupedDailyFn = vi.fn(async ({ dateString }: { dateString: string }) =>
+      dateString === "2026-05-22" ? [sampleBar("QQQ")] : [],
+    );
+
+    const resolved = await resolveSessionDateAndResults({
+      db,
+      apiKey: "key",
+      now,
+      explicitDate: undefined,
+      force: true,
+      tickersUpper: ["QQQ"],
+      logger: silentLogger(),
+      fetchGroupedDailyFn,
+    });
+
+    expect(resolved?.sessionDate).toBe("2026-05-22");
+    expect(getPipelineState(db, "last_ingest_was_stale")).toBe("1");
+    db.close();
+  });
+
+  it("returns null and marks stale when the fallback date is already current (no fallback fetch)", async () => {
+    const db = openMemoryDb();
+    const now = new Date("2026-05-26T20:00:00-04:00");
+    seedDateRow(db, "2026-05-25");
+    const fetchGroupedDailyFn = vi.fn(async (_input: { dateString: string }) => [] as MassiveGroupedBar[]);
+
+    const resolved = await resolveSessionDateAndResults({
+      db,
+      apiKey: "key",
+      now,
+      explicitDate: undefined,
+      force: false,
+      tickersUpper: ["QQQ"],
+      logger: silentLogger(),
+      fetchGroupedDailyFn,
+    });
+
+    expect(resolved).toBeNull();
+    expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(1);
+    expect(getPipelineState(db, "last_ingest_was_stale")).toBe("1");
+    db.close();
+  });
+
+  it("fails clearly when all three recent weekdays return 0 bars", async () => {
+    const db = openMemoryDb();
+    const now = new Date("2026-05-26T20:00:00-04:00");
+    const fetchGroupedDailyFn = vi.fn(async (_input: { dateString: string }) => [] as MassiveGroupedBar[]);
+
+    await expect(
+      resolveSessionDateAndResults({
+        db,
+        apiKey: "key",
+        now,
+        explicitDate: undefined,
+        force: true,
+        tickersUpper: ["QQQ"],
+        logger: silentLogger(),
+        fetchGroupedDailyFn,
+      }),
+    ).rejects.toThrow("no session bars for recent ET weekdays");
+    expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(3);
+    db.close();
+  });
+
+  it("keeps --date as a single attempt with no weekday fallback", async () => {
+    const db = openMemoryDb();
+    const fetchGroupedDailyFn = vi.fn(async (_input: { dateString: string }) => [] as MassiveGroupedBar[]);
+
+    const resolved = await resolveSessionDateAndResults({
+      db,
+      apiKey: "key",
+      now: new Date("2026-05-26T20:00:00-04:00"),
+      explicitDate: "2026-05-22",
+      force: true,
+      tickersUpper: ["QQQ"],
+      logger: silentLogger(),
+      fetchGroupedDailyFn,
+    });
+
+    expect(resolved?.sessionDate).toBe("2026-05-22");
+    expect(resolved?.results).toEqual([]);
+    expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(1);
+    db.close();
+  });
+});
+
+describe("insertGroupedSessionRows coverage guards", () => {
+  const universe = ["AAA", "BBB", "CCC", "DDD", "EEE", "QQQ"];
+  const mask = new Set(universe);
+
+  function run(
+    db: InstanceType<typeof Database>,
+    rows: MassiveGroupedBar[],
+    extra: { held?: string[] } = {},
+  ): void {
+    const held = extra.held ?? [];
+    insertGroupedSessionRows({
+      db,
+      sessionDate: "2026-06-18",
+      tickerMask: new Set([...universe, ...held]),
+      expectedMaskCount: universe.length,
+      rows,
+      logger: silentLogger(),
+      quorumTickers: mask,
+      requiredTickers: new Set(["QQQ", ...held]),
+    });
+  }
+
+  it("rejects a session missing QQQ and writes zero rows", () => {
+    const db = openMemoryDb();
+    expect(() => run(db, ["AAA", "BBB", "CCC", "DDD", "EEE"].map(sampleBar))).toThrow(
+      "missing required tickers: QQQ",
+    );
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
+
+  it("rejects a session missing an open held name outside the universe, zero writes", () => {
+    const db = openMemoryDb();
+    expect(() => run(db, universe.map(sampleBar), { held: ["HELD"] })).toThrow(
+      "missing required tickers: HELD",
+    );
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
+
+  it("duplicate rows do not inflate the 80% quorum", () => {
+    const db = openMemoryDb();
+    const rows = ["AAA", "BBB", "CCC", "QQQ"].flatMap((t) => [sampleBar(t), sampleBar(t), sampleBar(t)]);
+    expect(() => run(db, rows)).toThrow("Ingestion aborted");
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
+
+  it("held-only names outside the universe do not inflate the quorum", () => {
+    const db = openMemoryDb();
+    const held = ["H1", "H2", "H3", "H4"];
+    // 3 universe + QQQ = 4/6 = 67% < 80%; held names must not count toward quorum.
+    const rows = ["AAA", "BBB", "CCC", "QQQ", ...held].map(sampleBar);
+    expect(() => run(db, rows, { held })).toThrow("Ingestion aborted");
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
+
+  it("writes rows when universe quorum and required tickers are all present", () => {
+    const db = openMemoryDb();
+    run(db, [...universe, "HELD"].map(sampleBar), { held: ["HELD"] });
+    const count = (db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c;
+    expect(count).toBe(universe.length + 1);
     db.close();
   });
 });
