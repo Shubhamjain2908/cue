@@ -3,6 +3,7 @@
  * Mirrors `runBacktest` §6.2–6.3 semantics at a single as-of date (last QQQ trading day in DB).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,6 +23,7 @@ import {
   type SignalInsert,
 } from "../db/queries.js";
 import { initSchema } from "../db/schema.js";
+import { openCueDbReadonly } from "../db/provider.js";
 import { addCalendarDays } from "../shared/date-utils.js";
 import {
   type DailyBar,
@@ -328,6 +330,8 @@ function replayExitReason(
 export interface RunLiveScreenOptions {
   /** Calendar session `YYYY-MM-DD` (must exist for QQQ in `daily_prices`). */
   readonly asOf?: string;
+  /** Evaluate and log proposed changes only; perform no DB writes. */
+  readonly dryRun?: boolean;
 }
 
 export function runLiveScreen(
@@ -338,6 +342,7 @@ export function runLiveScreen(
   const cfg: RankingConfig = { ...DEFAULT_RANKING_CONFIG };
   const appCfg = getConfig();
   const effectiveTopN = LOCKED_TOP_N;
+  const dryRun = options?.dryRun === true;
 
   const asOf = resolveScreenAsOfDate(db, options?.asOf);
   const universe = loadUniverseTickers();
@@ -465,7 +470,7 @@ export function runLiveScreen(
     WHERE id = @positionId AND status = 'OPEN'
   `);
 
-  const tx = db.transaction(() => {
+  const txBody = (): void => {
     if (mode === "stop") {
       for (const pos of openRows) {
         if (exitReasonByTicker.has(pos.ticker)) {
@@ -504,6 +509,13 @@ export function runLiveScreen(
           cfg.atrTightenThresholdPct,
         );
         if (newStop !== pos.currentStop || nextHigh !== prevHigh) {
+          if (dryRun) {
+            cueLogger.info(
+              `screen[dry-run]: would update stop ${pos.ticker} #${String(pos.positionId)} ` +
+                `stop=${String(pos.currentStop)}->${String(newStop)} high=${String(prevHigh)}->${String(nextHigh)}`,
+            );
+            continue;
+          }
           updateStopStmt.run({
             positionId: pos.positionId,
             newStop,
@@ -527,7 +539,7 @@ export function runLiveScreen(
 
     // Stamp current_rank on all open positions at rebalance time.
     // Runs after exits are determined (REBALANCE_DROP positions will close shortly).
-    if (mode === "rebalance") {
+    if (mode === "rebalance" && !dryRun) {
       const stampRankStmt = db.prepare(
         `UPDATE positions SET current_rank = @rank
          WHERE status = 'OPEN'
@@ -567,6 +579,12 @@ export function runLiveScreen(
         signalType: "MOMENTUM",
         price: exitClose,
       };
+      if (dryRun) {
+        cueLogger.info(
+          `screen[dry-run]: would close ${pos.ticker} #${String(pos.positionId)} reason=${reason} exit=${String(exitClose)}`,
+        );
+        continue;
+      }
       insertSignal(db, sellRow);
       closePosition(db, pos.positionId, asOf, exitClose, mapLiveExitReason(reason));
     }
@@ -577,6 +595,7 @@ export function runLiveScreen(
 
     const openCap = Math.min(appCfg.MAX_POSITIONS, effectiveTopN);
     let openSlots = listOpenPositions(db).length;
+    const proposedBuys = new Set<string>();
     const rankedLen = fullRanked.length;
     for (const rankEntry of fullRanked.slice(0, effectiveTopN)) {
       if (openSlots >= openCap) {
@@ -592,7 +611,7 @@ export function runLiveScreen(
       `,
         )
         .get({ ticker: t }) as { x: number } | undefined;
-      if (alreadyOpen !== undefined) {
+      if (alreadyOpen !== undefined || proposedBuys.has(t)) {
         continue;
       }
 
@@ -630,6 +649,14 @@ export function runLiveScreen(
         atr14: entryAtrVal,
         initialAtrStop: initialStop,
       };
+      if (dryRun) {
+        cueLogger.info(
+          `screen[dry-run]: would open BUY ${t} rank=${String(rankEntry.rank)} price=${String(closePx)} stop=${String(initialStop)}`,
+        );
+        proposedBuys.add(t);
+        openSlots += 1;
+        continue;
+      }
       const ins = insertSignal(db, buy);
       if (ins.changes === 0) {
         continue;
@@ -644,7 +671,7 @@ export function runLiveScreen(
     }
 
     const benchDepth = appCfg.WATCHLIST_BENCH_DEPTH;
-    if (benchDepth > 0) {
+    if (benchDepth > 0 && !dryRun) {
       const benchSlice = fullRanked.slice(effectiveTopN, effectiveTopN + benchDepth);
       for (const rankEntry of benchSlice) {
         const t = rankEntry.ticker;
@@ -684,9 +711,13 @@ export function runLiveScreen(
         }
       }
     }
-  });
+  };
 
-  tx();
+  if (dryRun) {
+    txBody();
+  } else {
+    db.transaction(txBody)();
+  }
 
   const sells = openRows.filter((p) => exitReasonByTicker.has(p.ticker)).length;
   const baseSummary = `screen: asOf=${asOf} mode=${mode} regimeOk=${regimeOk ? "1" : "0"} sells=${sells}`;
@@ -797,7 +828,26 @@ export function runExecuteStopsCli(argv: readonly string[] = process.argv.slice(
     return;
   }
 
+  const dryRun = argv.includes("--dry-run");
   const config = getConfig();
+  if (dryRun) {
+    const dbPath = path.isAbsolute(config.DB_PATH)
+      ? config.DB_PATH
+      : path.resolve(process.cwd(), config.DB_PATH);
+    if (!fs.existsSync(dbPath)) {
+      console.error(`execute-stops: --dry-run needs an existing DB, not found: ${dbPath}`);
+      process.exitCode = 1;
+      return;
+    }
+    const db = openCueDbReadonly(config.DB_PATH);
+    try {
+      runLiveScreen(db, "stop", { asOf: explicitAsOf, dryRun: true });
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
   const db = new Database(config.DB_PATH);
   try {
     initSchema(db);
