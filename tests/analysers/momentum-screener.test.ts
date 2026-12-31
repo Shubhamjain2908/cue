@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runLiveScreen } from "../../src/analysers/momentum-screener.js";
 import { resetConfigCache } from "../../src/config/index.js";
 import { RegimeGateNotInitialized } from "../../src/errors.js";
+import { DEFAULT_RANKING_CONFIG } from "../../src/enrichers/momentum-types.js";
 import { insertDailyPrices, insertPosition, insertSignal } from "../../src/db/queries.js";
 import { initSchema } from "../../src/db/schema.js";
 
@@ -288,7 +289,7 @@ describe("runLiveScreen WATCHLIST bench", () => {
     db.close();
   });
 
-  it("stamps current_rank on REBALANCE_DROP positions before they close", () => {
+  it("stamps current_rank on REBALANCE_DROP positions and records a dated exit decision", () => {
     const db = openTestDb();
     const momentumEnds: Record<string, number> = {
       BBB: 210,
@@ -318,10 +319,24 @@ describe("runLiveScreen WATCHLIST bench", () => {
     runLiveScreen(db, "rebalance", { asOf });
 
     const row = db
-      .prepare(`SELECT current_rank, status, exit_reason FROM positions WHERE id = ?`)
-      .get(positionId) as { current_rank: number | null; status: string; exit_reason: string | null };
-    expect(row.status).toBe("CLOSED");
-    expect(row.exit_reason).toBe("REBALANCE_DROP");
+      .prepare(
+        `SELECT current_rank, status, exit_reason, exit_decision_date, pending_exit_reason, exit_fill_date
+         FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      current_rank: number | null;
+      status: string;
+      exit_reason: string | null;
+      exit_decision_date: string | null;
+      pending_exit_reason: string | null;
+      exit_fill_date: string | null;
+    };
+    // Decision is recorded today; the fill (SELL + close) happens at the next bar open.
+    expect(row.status).toBe("OPEN");
+    expect(row.exit_reason).toBeNull();
+    expect(row.exit_decision_date).toBe(asOf);
+    expect(row.pending_exit_reason).toBe("REBALANCE_DROP");
+    expect(row.exit_fill_date).toBeNull();
     expect(row.current_rank).toBe(4);
 
     db.close();
@@ -522,10 +537,10 @@ describe("runLiveScreen stop mode", () => {
     db.close();
   });
 
-  it("closes immediately when asOf bar is below persisted currentStop", () => {
-    // Confirms the fix correctly uses currentStop (not initialAtrStop) for breach detection.
+  it("records a dated TRAILING_STOP decision when asOf bar is below persisted currentStop", () => {
+    // Confirms breach detection uses currentStop (not initialAtrStop):
     // Entry=100, initialAtrStop=88, currentStopLoss=97 (ratcheted), asOf bar=95.
-    // 95 > 88 (initialAtrStop) → old code: no close. 95 < 97 (currentStop) → new code: close.
+    // 95 > 88 (initialAtrStop) → old code: no close. 95 < 97 (currentStop) → decision.
     const db = openTestDb();
     // Flat at 100, last bar at 95
     const asOf = seedFlatUniverse(db, { AAA: 95 });
@@ -544,20 +559,29 @@ describe("runLiveScreen stop mode", () => {
     runLiveScreen(db, "stop", { asOf });
 
     const position = db
-      .prepare(`SELECT status, exit_reason FROM positions WHERE id = ?`)
-      .get(positionId) as { status: string; exit_reason: string | null };
-    expect(position.status).toBe("CLOSED");
-    expect(position.exit_reason).toBe("TRAILING_STOP");
+      .prepare(
+        `SELECT status, exit_reason, exit_decision_date, pending_exit_reason FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      status: string;
+      exit_reason: string | null;
+      exit_decision_date: string | null;
+      pending_exit_reason: string | null;
+    };
+    expect(position.status).toBe("OPEN");
+    expect(position.exit_decision_date).toBe(asOf);
+    expect(position.pending_exit_reason).toBe("TRAILING_STOP");
 
-    const sell = db
-      .prepare(`SELECT signal_type FROM signals WHERE signal = 'SELL' AND ticker = 'AAA'`)
-      .get() as { signal_type: string };
-    expect(sell.signal_type).toBe("MOMENTUM");
+    // No SELL is written until the fill bar exists.
+    const sellCount = db
+      .prepare(`SELECT COUNT(*) AS c FROM signals WHERE signal = 'SELL' AND ticker = 'AAA'`)
+      .get() as { c: number };
+    expect(sellCount.c).toBe(0);
 
     db.close();
   });
 
-  it("closes on trailing stop without recording a stop_movement for the exit", () => {
+  it("records a trailing-stop decision without a stop_movement for the exit", () => {
     const db = openTestDb();
     const asOf = seedFlatUniverse(db, { AAA: 88 });
     const entryDate = qqqDateOffset(db, asOf, 30);
@@ -573,22 +597,335 @@ describe("runLiveScreen stop mode", () => {
     runLiveScreen(db, "stop", { asOf });
 
     const position = db
-      .prepare(`SELECT status, exit_reason FROM positions WHERE id = ?`)
-      .get(positionId) as { status: string; exit_reason: string | null };
-    expect(position.status).toBe("CLOSED");
-    expect(position.exit_reason).toBe("TRAILING_STOP");
+      .prepare(`SELECT status, exit_decision_date, pending_exit_reason FROM positions WHERE id = ?`)
+      .get(positionId) as {
+      status: string;
+      exit_decision_date: string | null;
+      pending_exit_reason: string | null;
+    };
+    expect(position.status).toBe("OPEN");
+    expect(position.exit_decision_date).toBe(asOf);
+    expect(position.pending_exit_reason).toBe("TRAILING_STOP");
 
     const count = db
       .prepare(`SELECT COUNT(*) AS c FROM stop_movements WHERE position_id = ?`)
       .get(positionId) as { c: number };
     expect(count.c).toBe(0);
 
-    const sell = db
-      .prepare(`SELECT signal, price FROM signals WHERE ticker = 'AAA' AND signal = 'SELL' AND date = ?`)
-      .get(asOf) as { signal: string; price: number };
-    expect(sell.signal).toBe("SELL");
-    expect(sell.price).toBe(88);
+    db.close();
+  });
+});
 
+describe("runLiveScreen explicit paper fills and exit chronology", () => {
+  beforeEach(() => {
+    envBase();
+  });
+
+  afterEach(() => {
+    Object.assign(process.env, savedEnv);
+    resetConfigCache();
+  });
+
+  function addDays(ymd: string, n: number): string {
+    const d = new Date(`${ymd}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+
+  function addBar(
+    db: SqliteConnection,
+    ticker: string,
+    date: string,
+    bar: { open: number; close: number; low?: number; high?: number },
+  ): void {
+    insertDailyPrices(db, ticker, [
+      {
+        date,
+        open: bar.open,
+        high: bar.high ?? Math.max(bar.open, bar.close) * 1.01,
+        low: bar.low ?? Math.min(bar.open, bar.close) * 0.99,
+        close: bar.close,
+        volume: 1_000_000,
+      },
+    ]);
+  }
+
+  function seedLegacyPosition(
+    db: SqliteConnection,
+    opts: { ticker?: string; entryDate: string; entryPrice: number; stop: number; high?: number },
+  ): number {
+    const ticker = opts.ticker ?? "AAA";
+    const ins = insertSignal(db, {
+      ticker,
+      date: opts.entryDate,
+      signal: "BUY",
+      price: opts.entryPrice,
+      momentumRank: 1,
+      universeRankedCount: UNIVERSE_TICKERS.length,
+      momentum12_1Return: 0.5,
+      atr14: 2.5,
+      initialAtrStop: opts.stop,
+    });
+    const { lastInsertRowid } = insertPosition(db, {
+      signalId: Number(ins.lastInsertRowid),
+      entryDate: opts.entryDate,
+      entryPrice: opts.entryPrice,
+      status: "OPEN",
+    });
+    db.prepare(
+      `UPDATE positions SET current_stop_loss = ?, highest_close_since_entry = ? WHERE id = ?`,
+    ).run(opts.stop, opts.high ?? opts.entryPrice, Number(lastInsertRowid));
+    return Number(lastInsertRowid);
+  }
+
+  it("fills a pending exit at the next bar open × 0.999 and aligns SELL with the ledger", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, { AAA: 88 });
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+
+    runLiveScreen(db, "stop", { asOf });
+    // Repeated evaluation on the same session must not duplicate the decision.
+    runLiveScreen(db, "stop", { asOf });
+
+    const next = addDays(asOf, 1);
+    addBar(db, "QQQ", next, { open: 125, close: 125 });
+    addBar(db, "AAA", next, { open: 87, close: 87 });
+    runLiveScreen(db, "stop", { asOf: next });
+
+    const pos = db
+      .prepare(
+        `SELECT status, exit_reason, exit_date, exit_price, exit_decision_date, exit_fill_date
+         FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      status: string;
+      exit_reason: string | null;
+      exit_date: string | null;
+      exit_price: number | null;
+      exit_decision_date: string | null;
+      exit_fill_date: string | null;
+    };
+    expect(pos.status).toBe("CLOSED");
+    expect(pos.exit_reason).toBe("TRAILING_STOP");
+    expect(pos.exit_decision_date).toBe(asOf);
+    expect(pos.exit_fill_date).toBe(next);
+    expect(pos.exit_date).toBe(next);
+    expect(pos.exit_price).toBeCloseTo(87 * 0.999, 6);
+
+    const sells = db
+      .prepare(`SELECT date, price, alerted FROM signals WHERE ticker = 'AAA' AND signal = 'SELL'`)
+      .all() as Array<{ date: string; price: number; alerted: number }>;
+    expect(sells).toHaveLength(1);
+    expect(sells[0]!.date).toBe(next);
+    expect(sells[0]!.price).toBeCloseTo(87 * 0.999, 6);
+    expect(sells[0]!.alerted).toBe(0);
+    db.close();
+  });
+
+  it("evaluates the fill-day close and fills the exit on the following session open", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, { AAA: 100 });
+    const { signalId } = { signalId: 0 };
+    void signalId;
+
+    // Pending entry decided at `asOf` (flat price 100); fills next session open 100 × 1.001.
+    const decisionDate = asOf;
+    const ins = insertSignal(db, {
+      ticker: "AAA",
+      date: decisionDate,
+      signal: "BUY",
+      price: 100,
+      momentumRank: 1,
+      universeRankedCount: UNIVERSE_TICKERS.length,
+      momentum12_1Return: 0.5,
+      atr14: 2.5,
+      initialAtrStop: 90,
+    });
+    const positionId = Number(
+      insertPosition(db, {
+        signalId: Number(ins.lastInsertRowid),
+        entryDate: decisionDate,
+        entryPrice: 100,
+        status: "OPEN",
+        decisionDate,
+        entryFillDate: null,
+      }).lastInsertRowid,
+    );
+
+    const fillDay = addDays(asOf, 1);
+    addBar(db, "QQQ", fillDay, { open: 125, close: 126 });
+    addBar(db, "AAA", fillDay, { open: 100, close: 80 });
+
+    runLiveScreen(db, "stop", { asOf: fillDay });
+
+    const afterFill = db
+      .prepare(
+        `SELECT status, entry_price, entry_fill_date, exit_decision_date, pending_exit_reason
+         FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      status: string;
+      entry_price: number;
+      entry_fill_date: string | null;
+      exit_decision_date: string | null;
+      pending_exit_reason: string | null;
+    };
+    expect(afterFill.entry_fill_date).toBe(fillDay);
+    expect(afterFill.entry_price).toBeCloseTo(100 * 1.001, 6);
+    expect(afterFill.status).toBe("OPEN");
+    expect(afterFill.exit_decision_date).toBe(fillDay);
+    expect(afterFill.pending_exit_reason).toBe("TRAILING_STOP");
+
+    const exitDay = addDays(fillDay, 1);
+    addBar(db, "QQQ", exitDay, { open: 126, close: 127 });
+    addBar(db, "AAA", exitDay, { open: 79, close: 79 });
+    runLiveScreen(db, "stop", { asOf: exitDay });
+
+    const closed = db
+      .prepare(`SELECT status, exit_date, exit_price FROM positions WHERE id = ?`)
+      .get(positionId) as { status: string; exit_date: string | null; exit_price: number | null };
+    expect(closed.status).toBe("CLOSED");
+    expect(closed.exit_date).toBe(exitDay);
+    expect(closed.exit_price).toBeCloseTo(79 * 0.999, 6);
+    db.close();
+  });
+
+  it("does not breach when only the intraday low is below the stop", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, { AAA: 100 });
+    db.prepare(`UPDATE daily_prices SET low = 80, close = 100 WHERE ticker = 'AAA' AND date = ?`).run(
+      asOf,
+    );
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+
+    runLiveScreen(db, "stop", { asOf });
+
+    const pos = db
+      .prepare(`SELECT exit_decision_date FROM positions WHERE id = ?`)
+      .get(positionId) as { exit_decision_date: string | null };
+    expect(pos.exit_decision_date).toBeNull();
+    db.close();
+  });
+
+  it("uses no stale bar: no stop progress or exit decision without an asOf bar", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, { AAA: 115 });
+    db.prepare(`DELETE FROM daily_prices WHERE ticker = 'AAA' AND date = ?`).run(asOf);
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+
+    runLiveScreen(db, "stop", { asOf });
+
+    const pos = db
+      .prepare(`SELECT current_stop_loss, exit_decision_date FROM positions WHERE id = ?`)
+      .get(positionId) as { current_stop_loss: number; exit_decision_date: string | null };
+    expect(pos.current_stop_loss).toBe(90);
+    expect(pos.exit_decision_date).toBeNull();
+    const movements = db.prepare(`SELECT COUNT(*) AS c FROM stop_movements`).get() as { c: number };
+    expect(movements.c).toBe(0);
+    db.close();
+  });
+
+  it("hydrates and evaluates an open holding outside the universe", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, {});
+    const flat = Array.from({ length: 320 }, () => 100);
+    insertDailyPrices(db, "OUT", barsFromCloses(flat));
+    db.prepare(`UPDATE daily_prices SET close = 80, open = 80 WHERE ticker = 'OUT' AND date = ?`).run(
+      asOf,
+    );
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, {
+      ticker: "OUT",
+      entryDate,
+      entryPrice: 100,
+      stop: 90,
+    });
+
+    runLiveScreen(db, "stop", { asOf });
+
+    const pos = db
+      .prepare(`SELECT exit_decision_date, pending_exit_reason FROM positions WHERE id = ?`)
+      .get(positionId) as { exit_decision_date: string | null; pending_exit_reason: string | null };
+    expect(pos.exit_decision_date).toBe(asOf);
+    expect(pos.pending_exit_reason).toBe("TRAILING_STOP");
+    db.close();
+  });
+
+  it("prefers an earlier trailing breach over a later max-hold due date", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, {});
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+    const breachDate = qqqDateOffset(db, asOf, 25);
+    db.prepare(`UPDATE daily_prices SET close = 80 WHERE ticker = 'AAA' AND date = ?`).run(breachDate);
+
+    DEFAULT_RANKING_CONFIG.maxHoldDays = 10;
+    runLiveScreen(db, "stop", { asOf });
+    DEFAULT_RANKING_CONFIG.maxHoldDays = 40;
+
+    const pos = db
+      .prepare(`SELECT exit_decision_date, pending_exit_reason FROM positions WHERE id = ?`)
+      .get(positionId) as { exit_decision_date: string | null; pending_exit_reason: string | null };
+    expect(pos.pending_exit_reason).toBe("TRAILING_STOP");
+    expect(pos.exit_decision_date).toBe(breachDate);
+    db.close();
+  });
+
+  it("prefers an earlier max-hold due date over a later trailing breach", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, { AAA: 85 });
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+    const dueDate = qqqDateOffset(db, asOf, 20); // 10th session after entry
+
+    DEFAULT_RANKING_CONFIG.maxHoldDays = 10;
+    runLiveScreen(db, "stop", { asOf });
+    DEFAULT_RANKING_CONFIG.maxHoldDays = 40;
+
+    const pos = db
+      .prepare(`SELECT exit_decision_date, pending_exit_reason FROM positions WHERE id = ?`)
+      .get(positionId) as { exit_decision_date: string | null; pending_exit_reason: string | null };
+    expect(pos.pending_exit_reason).toBe("MAX_HOLD");
+    expect(pos.exit_decision_date).toBe(dueDate);
+    db.close();
+  });
+
+  it("suppresses the alert for a late-discovered missed breach", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, {});
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+    const d1 = qqqDateOffset(db, asOf, 2);
+    const d2 = qqqDateOffset(db, asOf, 1);
+    db.prepare(`UPDATE daily_prices SET close = 80 WHERE ticker = 'AAA' AND date = ?`).run(d1);
+    db.prepare(`UPDATE daily_prices SET open = 79 WHERE ticker = 'AAA' AND date = ?`).run(d2);
+
+    runLiveScreen(db, "stop", { asOf });
+
+    const pos = db
+      .prepare(
+        `SELECT status, exit_decision_date, exit_date, exit_fill_date FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      status: string;
+      exit_decision_date: string | null;
+      exit_date: string | null;
+      exit_fill_date: string | null;
+    };
+    expect(pos.status).toBe("CLOSED");
+    expect(pos.exit_decision_date).toBe(d1);
+    expect(pos.exit_fill_date).toBe(d2);
+    expect(pos.exit_date).toBe(d2);
+
+    const sell = db
+      .prepare(`SELECT date, alerted FROM signals WHERE ticker = 'AAA' AND signal = 'SELL'`)
+      .get() as { date: string; alerted: number };
+    expect(sell.date).toBe(d2);
+    // Fill date is before the run session: not an on-time operational alert.
+    expect(sell.alerted).toBe(1);
     db.close();
   });
 });

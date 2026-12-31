@@ -15,13 +15,12 @@ import { parseOptionalYmdFromArgv } from "../cli/ymd-arg.js";
 import { getConfig } from "../config/index.js";
 import { RegimeGateNotInitialized } from "../errors.js";
 import {
-  closePosition,
   insertPosition,
   insertSignal,
   insertStopMovement,
-  mapLiveExitReason,
   type SignalInsert,
 } from "../db/queries.js";
+import { settlePendingFills } from "./paper-fills.js";
 import { initSchema } from "../db/schema.js";
 import { openCueDbReadonly } from "../db/provider.js";
 import { addCalendarDays } from "../shared/date-utils.js";
@@ -99,68 +98,6 @@ export function collectRankingExclusions(input: {
   return excluded;
 }
 
-/** As-of bar from day map, else last bar on or before `asOf` in the ticker series. */
-function resolveAsOfBar(
-  ticker: string,
-  dayMap: Map<string, DailyBar>,
-  byTicker: Map<string, DailyBar[]>,
-  asOf: string,
-): DailyBar | undefined {
-  const direct = dayMap.get(ticker);
-  if (direct !== undefined) {
-    return direct;
-  }
-  const series = byTicker.get(ticker);
-  if (series === undefined) {
-    return undefined;
-  }
-  const ub = upperBoundInclusiveByDate(series, asOf);
-  return ub >= 0 ? series[ub] : undefined;
-}
-
-/**
- * Exit fill for close + SELL signal. MAX_HOLD may use ledger high-water or entry when no bar exists;
- * other reasons require a resolved bar (no high-water ratchet — read-only exit evaluation).
- */
-function resolveExitClosePrice(
-  pos: OpenPositionRow,
-  reason: ExitReason,
-  bar: DailyBar | undefined,
-): number | undefined {
-  if (bar !== undefined) {
-    return bar.close;
-  }
-  if (reason !== "MAX_HOLD") {
-    return undefined;
-  }
-  const hw = pos.highestCloseSinceEntry;
-  if (hw !== null && hw > 0 && !Number.isNaN(hw)) {
-    return hw;
-  }
-  if (pos.entryPrice > 0 && !Number.isNaN(pos.entryPrice)) {
-    return pos.entryPrice;
-  }
-  return undefined;
-}
-
-function tradingDaysHeld(
-  sortedDates: readonly string[],
-  entryDate: string,
-  asOf: string,
-): number {
-  let count = 0;
-  for (const d of sortedDates) {
-    if (d <= entryDate) {
-      continue;
-    }
-    if (d > asOf) {
-      break;
-    }
-    count++;
-  }
-  return count;
-}
-
 function hydrateDailyPrices(
   db: SqliteConnection,
   tickers: readonly string[],
@@ -226,12 +163,13 @@ interface OpenPositionRow {
   highestCloseSinceEntry: number | null;
   currentStop: number;
   initialAtrStop: number;
+  /** Explicit paper fill state (migration 019). NULL for legacy rows. */
+  decisionDate: string | null;
+  entryFillDate: string | null;
+  exitDecisionDate: string | null;
   /**
    * The last date for which stop state was persisted to `stop_movements`.
-   * Falls back to `entry_date` when no movements exist yet.
-   * Used as the replay start anchor in `replayExitReason` — bars on or before
-   * this date have already been evaluated and must not be re-walked with a
-   * ratcheted stop that was only valid AFTER those bars traded.
+   * With no movements, replay starts at the fill day (fill-day close is evaluated).
    */
   lastEvaluatedDate: string;
 }
@@ -249,9 +187,12 @@ function listOpenPositions(db: SqliteConnection): OpenPositionRow[] {
       p.highest_close_since_entry AS highestCloseSinceEntry,
       COALESCE(p.current_stop_loss, sig.initial_atr_stop) AS currentStop,
       sig.initial_atr_stop AS initialAtrStop,
+      p.decision_date AS decisionDate,
+      p.entry_fill_date AS entryFillDate,
+      p.exit_decision_date AS exitDecisionDate,
       COALESCE(
         (SELECT MAX(sm.as_of_date) FROM stop_movements sm WHERE sm.position_id = p.id),
-        p.entry_date
+        date(COALESCE(p.entry_fill_date, p.decision_date, p.entry_date), '-1 day')
       ) AS lastEvaluatedDate
     FROM positions p
     INNER JOIN signals sig ON sig.id = p.signal_id
@@ -262,65 +203,95 @@ function listOpenPositions(db: SqliteConnection): OpenPositionRow[] {
     .all() as OpenPositionRow[];
 }
 
-function replayExitReason(
-  byTicker: Map<string, DailyBar[]>,
-  sortedTradingDates: readonly string[],
-  pos: OpenPositionRow,
-  asOf: string,
-  cfg: RankingConfig,
-): ExitReason | null {
-  if (tradingDaysHeld(sortedTradingDates, pos.entryDate, asOf) >= cfg.maxHoldDays) {
-    return "MAX_HOLD";
-  }
+/** Explicit pending entry: decided, not yet filled. */
+function isPendingEntry(pos: OpenPositionRow): boolean {
+  return pos.decisionDate !== null && pos.entryFillDate === null;
+}
 
-  const series = byTicker.get(pos.ticker);
-  if (!series) {
-    return null;
-  }
-  const asOfUb = upperBoundInclusiveByDate(series, asOf);
-  if (asOfUb < 0) {
-    return null;
-  }
+interface ExitDecision {
+  reason: ExitReason;
+  decisionDate: string;
+}
 
-  // Start replay from bar AFTER the last date already persisted to stop_movements
-  // (or entry_date when no movements exist yet). Replaying from entry with a
-  // ratcheted currentStop would false-trigger on bars that were valid when they
-  // traded but now appear below the evolved stop.
-  const lastEvalUb = upperBoundInclusiveByDate(series, pos.lastEvaluatedDate);
-  const loopStart = lastEvalUb + 1;
-  if (loopStart > asOfUb) {
-    return null;
-  }
+/**
+ * Close-based exit trigger for one position, keyed by position ID.
+ * Returns the first trailing breach date or first max-hold due date (whichever is earlier).
+ * Uses only real ticker bars (no stale/high-water/entry-price fallbacks).
+ */
+function computeExitTrigger(input: {
+  byTicker: Map<string, DailyBar[]>;
+  sortedTradingDates: readonly string[];
+  pos: OpenPositionRow;
+  asOf: string;
+  cfg: RankingConfig;
+}): ExitDecision | null {
+  const { byTicker, sortedTradingDates, pos, asOf, cfg } = input;
+  const fillDate = pos.entryFillDate ?? pos.entryDate;
 
-  // Seed from DB-persisted live state, not frozen signal values.
-  let currentStop = pos.currentStop;
-  let highestClose = pos.highestCloseSinceEntry ?? pos.entryPrice;
-
-  for (let i = loopStart; i <= asOfUb; i++) {
-    const bar = series[i]!;
-    if (bar.close <= currentStop) {
-      return "TRAILING_STOP";
-    }
-    const slice = series.slice(0, i + 1);
-    const highs = slice.map((b) => b.high);
-    const lows = slice.map((b) => b.low);
-    const closes = slice.map((b) => b.close);
-    const atrToday = atr(highs, lows, closes, cfg.atrPeriod);
-    if (atrToday === null) {
+  // Max-hold due date: first session where held trading days (after fill) reach maxHoldDays.
+  let maxHoldDue: string | null = null;
+  let held = 0;
+  for (const d of sortedTradingDates) {
+    if (d <= fillDate) {
       continue;
     }
-    highestClose = Math.max(highestClose, bar.close);
-    currentStop = computeTrailingStop(
-      currentStop,
-      highestClose,
-      pos.entryPrice,
-      atrToday,
-      cfg.atrMultiplierBase,
-      cfg.atrMultiplierTight,
-      cfg.atrTightenThresholdPct,
-    );
+    if (d > asOf) {
+      break;
+    }
+    held += 1;
+    if (held >= cfg.maxHoldDays) {
+      maxHoldDue = d;
+      break;
+    }
   }
 
+  // First trailing breach on real ticker bars after the last evaluated date.
+  let breachDate: string | null = null;
+  const series = byTicker.get(pos.ticker);
+  if (series) {
+    const asOfUb = upperBoundInclusiveByDate(series, asOf);
+    const lastEvalUb = upperBoundInclusiveByDate(series, pos.lastEvaluatedDate);
+    const loopStart = lastEvalUb + 1;
+    let currentStop = pos.currentStop;
+    let highestClose = pos.highestCloseSinceEntry ?? pos.entryPrice;
+    for (let i = loopStart; i <= asOfUb; i++) {
+      const bar = series[i]!;
+      if (bar.close <= currentStop) {
+        breachDate = bar.date;
+        break;
+      }
+      const slice = series.slice(0, i + 1);
+      const highs = slice.map((b) => b.high);
+      const lows = slice.map((b) => b.low);
+      const closes = slice.map((b) => b.close);
+      const atrToday = atr(highs, lows, closes, cfg.atrPeriod);
+      if (atrToday === null) {
+        continue;
+      }
+      highestClose = Math.max(highestClose, bar.close);
+      currentStop = computeTrailingStop(
+        currentStop,
+        highestClose,
+        pos.entryPrice,
+        atrToday,
+        cfg.atrMultiplierBase,
+        cfg.atrMultiplierTight,
+        cfg.atrTightenThresholdPct,
+      );
+    }
+  }
+
+  if (breachDate !== null && maxHoldDue !== null) {
+    return breachDate <= maxHoldDue
+      ? { reason: "TRAILING_STOP", decisionDate: breachDate }
+      : { reason: "MAX_HOLD", decisionDate: maxHoldDue };
+  }
+  if (breachDate !== null) {
+    return { reason: "TRAILING_STOP", decisionDate: breachDate };
+  }
+  if (maxHoldDue !== null) {
+    return { reason: "MAX_HOLD", decisionDate: maxHoldDue };
+  }
   return null;
 }
 
@@ -352,7 +323,21 @@ export function runLiveScreen(
       `screen: universe _meta.json total_ticker_count (${String(meta.total_ticker_count)}) !== universe file length (${String(universe.length)})`,
     );
   }
-  const allTickers = [...new Set([...universe, "QQQ"])].sort((a, b) => a.localeCompare(b));
+  // 1) Settle pending fills at eligible next-bar opens (no writes in dry-run).
+  if (!dryRun) {
+    const settled = settlePendingFills(db, asOf);
+    if (settled.entries > 0 || settled.exits > 0) {
+      cueLogger.info(
+        `screen: settled pending fills asOf=${asOf} entries=${String(settled.entries)} exits=${String(settled.exits)}`,
+      );
+    }
+  }
+
+  // 2) Hydrate universe + QQQ + open holdings (held names outside the universe included).
+  const holdingsTickers = listOpenPositions(db).map((p) => p.ticker);
+  const allTickers = [...new Set([...universe, "QQQ", ...holdingsTickers])].sort((a, b) =>
+    a.localeCompare(b),
+  );
   const dataFrom = addCalendarDays(asOf, -600);
   const rows = hydrateDailyPrices(db, allTickers, dataFrom, asOf);
   const byTicker = indexByTicker(rows);
@@ -367,6 +352,7 @@ export function runLiveScreen(
     throw new Error(`screen: no QQQ bar on or before asOf=${asOf}`);
   }
 
+  // Exact-date bars for `asOf` only — a stale bar must never stand in for the session.
   const dayMap = new Map<string, DailyBar>();
   for (const t of allTickers) {
     const s = byTicker.get(t);
@@ -374,18 +360,22 @@ export function runLiveScreen(
       continue;
     }
     const ub = upperBoundInclusiveByDate(s, asOf);
-    if (ub >= 0) {
+    if (ub >= 0 && s[ub]!.date === asOf) {
       dayMap.set(t, s[ub]!);
     }
   }
 
-  const exitReasonByTicker = new Map<string, ExitReason>();
+  // Exit decisions keyed by position ID (never by ticker).
+  const decisionByPosition = new Map<number, ExitDecision>();
   const openRows = listOpenPositions(db);
+  const evaluableRows = openRows.filter(
+    (pos) => !isPendingEntry(pos) && pos.exitDecisionDate === null,
+  );
 
-  for (const pos of openRows) {
-    const r = replayExitReason(byTicker, sortedTradingDates, pos, asOf, cfg);
-    if (r !== null) {
-      exitReasonByTicker.set(pos.ticker, r);
+  for (const pos of evaluableRows) {
+    const trigger = computeExitTrigger({ byTicker, sortedTradingDates, pos, asOf, cfg });
+    if (trigger !== null) {
+      decisionByPosition.set(pos.positionId, trigger);
     }
   }
 
@@ -457,10 +447,25 @@ export function runLiveScreen(
     }
     const topSet = new Set(fullRanked.slice(0, effectiveTopN).map((r) => r.ticker));
 
-    for (const pos of openRows) {
-      if (!topSet.has(pos.ticker) && !exitReasonByTicker.has(pos.ticker)) {
-        exitReasonByTicker.set(pos.ticker, "REBALANCE_DROP");
+    // Same-day decision priority: trailing stop → rotation → time.
+    for (const pos of evaluableRows) {
+      if (topSet.has(pos.ticker)) {
+        continue;
       }
+      const existing = decisionByPosition.get(pos.positionId);
+      if (existing === undefined) {
+        decisionByPosition.set(pos.positionId, {
+          reason: "REBALANCE_DROP",
+          decisionDate: asOf,
+        });
+      } else if (existing.reason === "MAX_HOLD" && existing.decisionDate >= asOf) {
+        // Max-hold due today loses to rotation; an earlier max-hold keeps its date.
+        decisionByPosition.set(pos.positionId, {
+          reason: "REBALANCE_DROP",
+          decisionDate: asOf,
+        });
+      }
+      // TRAILING_STOP always wins.
     }
   }
 
@@ -469,14 +474,23 @@ export function runLiveScreen(
     SET current_stop_loss = @newStop, highest_close_since_entry = @nextHigh
     WHERE id = @positionId AND status = 'OPEN'
   `);
+  const recordExitDecisionStmt = db.prepare(`
+    UPDATE positions
+    SET exit_decision_date = @decisionDate, pending_exit_reason = @reason
+    WHERE id = @positionId
+      AND status = 'OPEN'
+      AND exit_decision_date IS NULL
+      AND exit_fill_date IS NULL
+  `);
 
   const txBody = (): void => {
     if (mode === "stop") {
-      for (const pos of openRows) {
-        if (exitReasonByTicker.has(pos.ticker)) {
+      for (const pos of evaluableRows) {
+        if (decisionByPosition.has(pos.positionId)) {
           continue;
         }
-        const bar = resolveAsOfBar(pos.ticker, dayMap, byTicker, asOf);
+        // Only advance stop progress through the ticker bar actually evaluated for `asOf`.
+        const bar = dayMap.get(pos.ticker);
         if (bar === undefined) {
           continue;
         }
@@ -554,39 +568,34 @@ export function runLiveScreen(
       }
     }
 
-    for (const pos of openRows) {
-      const reason = exitReasonByTicker.get(pos.ticker);
-      if (reason === undefined) {
+    // Record dated exit decisions keyed by position ID. Fills (SELL + close) happen
+    // at the next eligible bar open via `settlePendingExits`.
+    for (const [positionId, decision] of decisionByPosition) {
+      const pos = openRows.find((p) => p.positionId === positionId);
+      if (pos === undefined) {
         continue;
       }
-      const bar = resolveAsOfBar(pos.ticker, dayMap, byTicker, asOf);
-      const exitClose = resolveExitClosePrice(pos, reason, bar);
-      if (exitClose === undefined) {
-        cueLogger.warn(
-          `screen: skip close ${pos.ticker} reason=${reason} — no price bar on or before asOf=${asOf} and no MAX_HOLD fallback`,
-        );
-        continue;
-      }
-      if (bar === undefined && reason === "MAX_HOLD") {
-        cueLogger.warn(
-          `screen: MAX_HOLD ${pos.ticker} exit_price=${String(exitClose)} fallback (no bar on or before asOf=${asOf})`,
-        );
-      }
-      const sellRow: SignalInsert = {
-        ticker: pos.ticker,
-        date: asOf,
-        signal: "SELL",
-        signalType: "MOMENTUM",
-        price: exitClose,
-      };
       if (dryRun) {
         cueLogger.info(
-          `screen[dry-run]: would close ${pos.ticker} #${String(pos.positionId)} reason=${reason} exit=${String(exitClose)}`,
+          `screen[dry-run]: would record exit decision ${pos.ticker} #${String(positionId)} ` +
+            `reason=${decision.reason} decisionDate=${decision.decisionDate}`,
         );
         continue;
       }
-      insertSignal(db, sellRow);
-      closePosition(db, pos.positionId, asOf, exitClose, mapLiveExitReason(reason));
+      recordExitDecisionStmt.run({
+        positionId,
+        decisionDate: decision.decisionDate,
+        reason: decision.reason,
+      });
+      cueLogger.info(
+        `screen: exit decision ${pos.ticker} #${String(positionId)} reason=${decision.reason} decisionDate=${decision.decisionDate}`,
+      );
+    }
+
+    // Catch-up fills: a decision dated before `asOf` settles at the first known bar
+    // after its decision date (late discovery — alert suppressed by settlePendingExits).
+    if (!dryRun && decisionByPosition.size > 0) {
+      settlePendingFills(db, asOf);
     }
 
     if (mode !== "rebalance" || !regimeOk) {
@@ -666,6 +675,9 @@ export function runLiveScreen(
         entryDate: asOf,
         entryPrice: closePx,
         status: "OPEN",
+        // Explicit pending entry: fills at the next eligible bar open.
+        decisionDate: asOf,
+        entryFillDate: null,
       });
       openSlots += 1;
     }
@@ -719,7 +731,7 @@ export function runLiveScreen(
     db.transaction(txBody)();
   }
 
-  const sells = openRows.filter((p) => exitReasonByTicker.has(p.ticker)).length;
+  const sells = decisionByPosition.size;
   const baseSummary = `screen: asOf=${asOf} mode=${mode} regimeOk=${regimeOk ? "1" : "0"} sells=${sells}`;
   if (mode === "stop") {
     cueLogger.debug(
