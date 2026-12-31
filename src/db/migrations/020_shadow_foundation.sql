@@ -1,4 +1,4 @@
--- Shadow run provenance, frozen inputs and universe membership (Phase 2 PR 10).
+-- Shadow run provenance, frozen inputs, universe membership and US macro regime (Phase 2 PR 10 and 11).
 BEGIN;
 CREATE TABLE shadow_universe_snapshots (
   id INTEGER PRIMARY KEY, universe_key TEXT NOT NULL, effective_from TEXT NOT NULL,
@@ -53,4 +53,13 @@ CREATE TABLE shadow_run_bars (
   CHECK(low<=min(open,close) AND high>=max(open,close)),
   PRIMARY KEY(run_id,ticker,session_date)
 ) WITHOUT ROWID;
+CREATE TABLE shadow_regime_daily (
+  run_id INTEGER NOT NULL REFERENCES shadow_pipeline_runs(id), policy_version TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('RISK_ON','NEUTRAL','DEFENSIVE','UNKNOWN')),
+  score INTEGER CHECK(score BETWEEN -5 AND 5),
+  breadth_coverage REAL NOT NULL CHECK(breadth_coverage BETWEEN 0 AND 1),
+  metrics_json TEXT NOT NULL CHECK(json_valid(metrics_json)),
+  reasons_json TEXT NOT NULL CHECK(json_valid(reasons_json)),
+  PRIMARY KEY(run_id,policy_version), CHECK((state='UNKNOWN') = (score IS NULL))
+);
 COMMIT;

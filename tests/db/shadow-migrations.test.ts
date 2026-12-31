@@ -23,11 +23,11 @@ const SHADOW_TABLES = [
   "shadow_regime_daily",
 ];
 
-describe("shadow migrations 020 and 021", () => {
-  it("create all tables from fresh and are a no-op on second run", () => {
+describe("shadow migration 020", () => {
+  it("creates all tables from fresh and is a no-op on second run", () => {
     const db = openDb();
     const first = initSchema(db);
-    expect(first.applied).toEqual(expect.arrayContaining(["020_shadow_run_evidence", "021_shadow_regime"]));
+    expect(first.applied).toContain("020_shadow_foundation");
     const tables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
       .all() as Array<{ name: string }>;
@@ -37,8 +37,7 @@ describe("shadow migrations 020 and 021", () => {
     const migrationsBefore = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
     const second = initSchema(db);
     expect(second.applied).toEqual([]);
-    expect(second.skipped).toContain("020_shadow_run_evidence");
-    expect(second.skipped).toContain("021_shadow_regime");
+    expect(second.skipped).toContain("020_shadow_foundation");
     const migrationsAfter = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
     expect(migrationsAfter.c).toBe(migrationsBefore.c);
     db.close();
@@ -56,7 +55,7 @@ describe("shadow migrations 020 and 021", () => {
       DROP TABLE shadow_pipeline_runs;
       DROP TABLE shadow_universe_membership;
       DROP TABLE shadow_universe_snapshots;
-      DELETE FROM _migrations WHERE id IN ('020_shadow_run_evidence', '021_shadow_regime');
+      DELETE FROM _migrations WHERE id = '020_shadow_foundation';
     `);
     db.prepare(`INSERT INTO pipeline_state (key, value) VALUES ('legacy_key', 'legacy_value')`).run();
     db.prepare(
@@ -65,7 +64,7 @@ describe("shadow migrations 020 and 021", () => {
     ).run();
 
     const upgraded = initSchema(db);
-    expect(upgraded.applied).toEqual(["020_shadow_run_evidence", "021_shadow_regime"]);
+    expect(upgraded.applied).toEqual(["020_shadow_foundation"]);
     expect(upgraded.skipped).toContain("019_position_fill_state");
     expect((db.prepare(`SELECT value FROM pipeline_state WHERE key = 'legacy_key'`).get() as { value: string }).value).toBe(
       "legacy_value",
@@ -85,13 +84,12 @@ describe("shadow migrations 020 and 021", () => {
     db.close();
   });
 
-  it("keeps each migration self-contained in a transaction with no ledger insert", () => {
+  it("keeps the migration self-contained in a transaction with no ledger insert", () => {
+    const file = "020_shadow_foundation.sql";
     const dir = path.resolve("src/db/migrations");
-    for (const file of ["020_shadow_run_evidence.sql", "021_shadow_regime.sql"]) {
-      const sql = fs.readFileSync(path.join(dir, file), "utf8");
-      expect(sql).toMatch(/^BEGIN;$/m);
-      expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
-      expect(sql).not.toMatch(/INSERT\s+INTO\s+_migrations/i);
-    }
+    const sql = fs.readFileSync(path.join(dir, file), "utf8");
+    expect(sql).toMatch(/^BEGIN;$/m);
+    expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
+    expect(sql).not.toMatch(/INSERT\s+INTO\s+_migrations/i);
   });
 });
