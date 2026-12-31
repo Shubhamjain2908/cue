@@ -24,6 +24,7 @@ import { settlePendingFills } from "./paper-fills.js";
 import { initSchema } from "../db/schema.js";
 import { openCueDbReadonly } from "../db/provider.js";
 import { addCalendarDays } from "../shared/date-utils.js";
+import { LIVE_POSITION_CAP } from "../shared/constants.js";
 import {
   type DailyBar,
   loadQqqTradingDates,
@@ -52,7 +53,7 @@ import {
 type SqliteConnection = InstanceType<typeof Database>;
 
 /** Live rebalance BUY cap — not overridable via MAX_POSITIONS or RankingConfig.topN. */
-const LOCKED_TOP_N = 3 as const;
+const LOCKED_TOP_N = LIVE_POSITION_CAP;
 
 type ExitReason = "TRAILING_STOP" | "MAX_HOLD" | "REBALANCE_DROP";
 
@@ -313,6 +314,7 @@ export function runLiveScreen(
   const cfg: RankingConfig = { ...DEFAULT_RANKING_CONFIG };
   const appCfg = getConfig();
   const effectiveTopN = LOCKED_TOP_N;
+  const openCap = Math.min(appCfg.MAX_POSITIONS, effectiveTopN);
   const dryRun = options?.dryRun === true;
 
   const asOf = resolveScreenAsOfDate(db, options?.asOf);
@@ -325,7 +327,7 @@ export function runLiveScreen(
   }
   // 1) Settle pending fills at eligible next-bar opens (no writes in dry-run).
   if (!dryRun) {
-    const settled = settlePendingFills(db, asOf);
+    const settled = settlePendingFills(db, asOf, openCap);
     if (settled.entries > 0 || settled.exits > 0) {
       cueLogger.info(
         `screen: settled pending fills asOf=${asOf} entries=${String(settled.entries)} exits=${String(settled.exits)}`,
@@ -599,14 +601,13 @@ export function runLiveScreen(
     // Catch-up fills: a decision dated before `asOf` settles at the first known bar
     // after its decision date (late discovery — alert suppressed by settlePendingExits).
     if (!dryRun && decisionByPosition.size > 0) {
-      settlePendingFills(db, asOf);
+      settlePendingFills(db, asOf, openCap);
     }
 
     if (mode !== "rebalance" || !regimeOk) {
       return;
     }
 
-    const openCap = Math.min(appCfg.MAX_POSITIONS, effectiveTopN);
     // A same-session pending exit frees its slot for a replacement entry: both fill at
     // the next bar open. Older unfilled pending exits (missing exit quote) keep their
     // slot so exposure cannot exceed the cap.

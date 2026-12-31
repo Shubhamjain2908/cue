@@ -15,3 +15,6 @@ export const TG_MAX = 4096;
 
 /** Characters reserved for the truncation suffix ── "\\n…(truncated)". */
 export const TG_TRUNCATE_RESERVE = 20;
+
+/** Hard live book cap shared by the screener and settlement paths. */
+export const LIVE_POSITION_CAP = 3;

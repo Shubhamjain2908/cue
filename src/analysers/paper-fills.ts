@@ -13,6 +13,7 @@ import { mapLiveExitReason, markSignalAlerted } from "../db/queries.js";
 import { insertSignal } from "../db/queries.js";
 import { DEFAULT_RANKING_CONFIG } from "../enrichers/momentum-types.js";
 import { compareIsoDate } from "../shared/date-utils.js";
+import { LIVE_POSITION_CAP } from "../shared/constants.js";
 
 const BUY_SLIPPAGE = 1.001;
 const SELL_SLIPPAGE = 0.999;
@@ -73,7 +74,14 @@ function nextBarAfter(
  * Settle pending entries at the earliest ticker bar open after the decision date.
  * Idempotent by explicit `entry_fill_date IS NULL` state, even when prices are equal.
  */
-export function settlePendingEntries(db: SqliteConnection, asOf?: string): number {
+export function settlePendingEntries(
+  db: SqliteConnection,
+  asOf?: string,
+  maxOpenPositions: number = LIVE_POSITION_CAP,
+): number {
+  const otherOpenStmt = db.prepare(
+    `SELECT COUNT(*) AS c FROM positions WHERE status = 'OPEN' AND id != ?`,
+  );
   const pending = db
     .prepare(
       `SELECT
@@ -95,6 +103,16 @@ export function settlePendingEntries(db: SqliteConnection, asOf?: string): numbe
   for (const row of pending) {
     const bar = nextBarAfter(db, row.ticker, row.decisionDate, asOf);
     if (bar === undefined || !Number.isFinite(bar.open) || bar.open <= 0) {
+      continue;
+    }
+    // Capacity guard: exits already settled, so other OPEN rows count real exposure.
+    // A replacement entry cannot fill while its outgoing pending exit is still open.
+    const otherOpen = (otherOpenStmt.get(row.positionId) as { c: number }).c;
+    if (otherOpen >= maxOpenPositions) {
+      cueLogger.warn(
+        `paper-fills: skip entry ${row.ticker} #${String(row.positionId)} — ` +
+          `capacity ${String(otherOpen)}/${String(maxOpenPositions)} open`,
+      );
       continue;
     }
     const fillPrice = bar.open * BUY_SLIPPAGE;
@@ -219,8 +237,12 @@ export function settlePendingExits(db: SqliteConnection, asOf?: string): number 
 }
 
 /** Settle exits first, then entries, as of the session being processed. */
-export function settlePendingFills(db: SqliteConnection, asOf?: string): SettleResult {
+export function settlePendingFills(
+  db: SqliteConnection,
+  asOf?: string,
+  maxOpenPositions: number = LIVE_POSITION_CAP,
+): SettleResult {
   const exits = settlePendingExits(db, asOf);
-  const entries = settlePendingEntries(db, asOf);
+  const entries = settlePendingEntries(db, asOf, maxOpenPositions);
   return { entries, exits };
 }

@@ -15,6 +15,7 @@ import { setPipelineState } from "../db/queries.js";
 import { openCueDb, type CueDatabase } from "../db/provider.js";
 import { parseOptionalYmdFromArgv } from "../cli/ymd-arg.js";
 import { addCalendarDays } from "../shared/date-utils.js";
+import { LIVE_POSITION_CAP } from "../shared/constants.js";
 import {
   loadUniverseTickers,
   tryLoadUniverseMeta,
@@ -540,7 +541,10 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
         const { restampPendingEntryFills } = await import(
           "../analysers/restamp-entry-fills.js"
         );
-        const count = restampPendingEntryFills(db);
+        const count = restampPendingEntryFills(db, {
+          asOf: resolved.sessionDate,
+          maxOpenPositions: Math.min(config.MAX_POSITIONS, LIVE_POSITION_CAP),
+        });
         if (count > 0) {
           logger.info(`ingest: restamped ${String(count)} position(s) to next-bar open`);
         }

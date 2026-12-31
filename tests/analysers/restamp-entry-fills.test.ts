@@ -247,4 +247,97 @@ describe("restampPendingEntryFills", () => {
   });
 });
 
+describe("restampPendingEntryFills capacity and settle order", () => {
+  it("waits for the outgoing quote, then settles exit before the replacement entry", () => {
+    const db = openMemoryDb();
+
+    const seedOpen = (
+      ticker: string,
+      opts: { decisionDate: string | null; entryFillDate: string | null },
+    ): number => {
+      const ins = insertSignal(db, { ...FRI_SIGNAL, ticker, date: opts.decisionDate ?? FRI_SIGNAL.date });
+      const pos = insertPosition(db, {
+        signalId: Number(ins.lastInsertRowid),
+        entryDate: "2026-01-05",
+        entryPrice: 100,
+        status: "OPEN",
+        decisionDate: opts.decisionDate ?? undefined,
+        entryFillDate: opts.entryFillDate,
+      });
+      return Number(pos.lastInsertRowid);
+    };
+
+    seedOpen("AAA", { decisionDate: "2025-12-29", entryFillDate: "2025-12-30" });
+    seedOpen("BBB", { decisionDate: "2025-12-29", entryFillDate: "2025-12-30" });
+    const outgoingId = seedOpen("OUT", {
+      decisionDate: "2025-12-29",
+      entryFillDate: "2025-12-30",
+    });
+    const replacementId = seedOpen("NEW", {
+      decisionDate: "2026-01-09",
+      entryFillDate: null,
+    });
+    db.prepare(
+      `UPDATE positions
+       SET exit_decision_date = '2026-01-09', pending_exit_reason = 'REBALANCE_DROP'
+       WHERE id = ?`,
+    ).run(outgoingId);
+
+    insertDailyPrices(db, "OUT", [
+      { date: "2026-01-05", open: 99, high: 101, low: 98, close: 100, volume: 100 },
+    ]);
+    insertDailyPrices(db, "NEW", [
+      { date: "2026-01-12", open: 50, high: 52, low: 49, close: 51, volume: 100 },
+    ]);
+
+    // Session 1: outgoing quote is withheld, so its pending exit cannot close.
+    // The replacement entry must not fill past the 3-name cap.
+    const firstCount = restampPendingEntryFills(db, { asOf: "2026-01-12" });
+    expect(firstCount).toBe(0);
+    const outgoingAfterFirst = db
+      .prepare(`SELECT status, exit_fill_date FROM positions WHERE id = ?`)
+      .get(outgoingId) as { status: string; exit_fill_date: string | null };
+    expect(outgoingAfterFirst.status).toBe("OPEN");
+    expect(outgoingAfterFirst.exit_fill_date).toBeNull();
+    const replacementAfterFirst = db
+      .prepare(`SELECT entry_fill_date FROM positions WHERE id = ?`)
+      .get(replacementId) as { entry_fill_date: string | null };
+    expect(replacementAfterFirst.entry_fill_date).toBeNull();
+    const filledOpenFirst = db
+      .prepare(`SELECT COUNT(*) AS c FROM positions WHERE status = 'OPEN' AND entry_fill_date IS NOT NULL`)
+      .get() as { c: number };
+    expect(filledOpenFirst.c).toBe(3);
+
+    // Session 2: restore the outgoing quote. Exit closes first, freeing the slot.
+    insertDailyPrices(db, "OUT", [
+      { date: "2026-01-13", open: 90, high: 91, low: 89, close: 90, volume: 100 },
+    ]);
+    const secondCount = restampPendingEntryFills(db, { asOf: "2026-01-13" });
+    expect(secondCount).toBe(1);
+
+    const outgoingAfterSecond = db
+      .prepare(`SELECT status, exit_date, exit_fill_date, exit_price FROM positions WHERE id = ?`)
+      .get(outgoingId) as {
+      status: string;
+      exit_date: string | null;
+      exit_fill_date: string | null;
+      exit_price: number | null;
+    };
+    expect(outgoingAfterSecond.status).toBe("CLOSED");
+    expect(outgoingAfterSecond.exit_fill_date).toBe("2026-01-13");
+    expect(outgoingAfterSecond.exit_price).toBeCloseTo(90 * 0.999, 6);
+
+    const replacementAfterSecond = db
+      .prepare(`SELECT entry_fill_date, entry_price FROM positions WHERE id = ?`)
+      .get(replacementId) as { entry_fill_date: string | null; entry_price: number };
+    expect(replacementAfterSecond.entry_fill_date).toBe("2026-01-12");
+    expect(replacementAfterSecond.entry_price).toBeCloseTo(50 * 1.001, 6);
+    const filledOpenSecond = db
+      .prepare(`SELECT COUNT(*) AS c FROM positions WHERE status = 'OPEN' AND entry_fill_date IS NOT NULL`)
+      .get() as { c: number };
+    expect(filledOpenSecond.c).toBe(3);
+    db.close();
+  });
+});
+
 
