@@ -49,7 +49,6 @@ import {
   BACKTEST_SLIPPAGE_BUY_MULTIPLIER,
   BACKTEST_SLIPPAGE_SELL_MULTIPLIER,
   BACKTEST_POSITION_USD,
-  BACKTEST_SETTLEMENT_EXTENSION_CALENDAR_DAYS,
   BACKTEST_WARMUP_CALENDAR_DAYS,
 } from "./types.js";
 import { loadUniverseTickers, tryLoadUniverseMeta } from "../universe/load-universe.js";
@@ -141,8 +140,10 @@ export function runBacktest(
     a.localeCompare(b),
   );
 
+  // Hydrate warmup + the evaluation window only. No post-window extension: pending
+  // entries from the final in-window session must not fill on a later date.
   const dataFrom = addCalendarDays(fromDate, -BACKTEST_WARMUP_CALENDAR_DAYS);
-  const dataTo = addCalendarDays(toDate, BACKTEST_SETTLEMENT_EXTENSION_CALENDAR_DAYS);
+  const dataTo = toDate;
   const rows = hydrateDailyPrices(db, allTickers, dataFrom, dataTo);
   if (rows.length === 0) {
     const span = db
