@@ -144,6 +144,10 @@ export interface PositionInsert {
   entryDate: string;
   entryPrice: number;
   status: PositionStatus;
+  /** Entry decision date (paper fill state). NULL = legacy row. */
+  decisionDate?: string | null;
+  /** Actual entry fill date. NULL with a decisionDate = pending entry. */
+  entryFillDate?: string | null;
 }
 
 export interface DailyPriceInsert {
@@ -500,14 +504,16 @@ export function insertPosition(
   }
 
   const stmt = db.prepare(`
-    INSERT INTO positions (signal_id, entry_date, entry_price, status)
-    VALUES (@signalId, @entryDate, @entryPrice, @status)
+    INSERT INTO positions (signal_id, entry_date, entry_price, status, decision_date, entry_fill_date)
+    VALUES (@signalId, @entryDate, @entryPrice, @status, @decisionDate, @entryFillDate)
   `);
   const info = stmt.run({
     signalId: row.signalId,
     entryDate: row.entryDate,
     entryPrice: row.entryPrice,
     status: row.status,
+    decisionDate: row.decisionDate ?? null,
+    entryFillDate: row.entryFillDate ?? null,
   });
   return { lastInsertRowid: BigInt(info.lastInsertRowid) };
 }
