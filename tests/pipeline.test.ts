@@ -81,6 +81,19 @@ describe("stepsForMode", () => {
       "brief",
     ]);
   });
+
+  it("appends shadow-run last only when shadow is enabled", () => {
+    expect(stepsForMode("rebalance", false).map((s) => s.name)).not.toContain("shadow-run");
+    expect(stepsForMode("stop", false).map((s) => s.name)).not.toContain("shadow-run");
+    expect(stepsForMode("rebalance", true).map((s) => s.name).at(-1)).toBe("shadow-run");
+    expect(stepsForMode("stop", true).map((s) => s.name)).toEqual([
+      "ingest",
+      "adjust-splits",
+      "execute-stops",
+      "brief",
+      "shadow-run",
+    ]);
+  });
 });
 
 describe("isWithinExecutionWindow", () => {
@@ -147,6 +160,18 @@ describe("pnpmRunArgs", () => {
       "rebalance",
     ]);
   });
+
+  it("forwards --mode to shadow:run", () => {
+    const shadow = PIPELINE_STEPS.find((s) => s.name === "shadow-run")!;
+    expect(pnpmRunArgs(shadow, "stop")).toEqual([
+      "run",
+      "cue",
+      "--",
+      "shadow:run",
+      "--mode",
+      "stop",
+    ]);
+  });
 });
 
 describe("getNyCalendarWeekday", () => {
@@ -185,6 +210,31 @@ describe("runPipelineWithSteps", () => {
     ]);
     const screenCall = calls.find((a) => a[3] === "screen");
     expect(screenCall).toEqual(["run", "cue", "--", "screen", "--force-rebalance"]);
+    db.close();
+  });
+
+  it("passes one invocation UUID only to ingest and shadow-run", () => {
+    const db = openPipelineTestDb();
+    const saved = process.env.CUE_SHADOW_INVOCATION_ID;
+    delete process.env.CUE_SHADOW_INVOCATION_ID;
+    const envByScript: Record<string, string | undefined> = {};
+    const spawn = vi.fn((_cmd, args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }): SpawnSyncReturns<Buffer> => {
+      const script = args?.[3];
+      if (script !== undefined) {
+        envByScript[script] = opts?.env?.CUE_SHADOW_INVOCATION_ID;
+      }
+      return { status: 0 } as SpawnSyncReturns<Buffer>;
+    }) as unknown as typeof spawnSync;
+
+    runPipelineWithSteps(stepsForMode("rebalance", true), "rebalance", db, { spawn });
+    const ingestId = envByScript.ingest;
+    expect(ingestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(envByScript["shadow:run"]).toBe(ingestId);
+    expect(envByScript.screen).toBeUndefined();
+    expect(envByScript.brief).toBeUndefined();
+    if (saved !== undefined) {
+      process.env.CUE_SHADOW_INVOCATION_ID = saved;
+    }
     db.close();
   });
 

@@ -451,6 +451,23 @@ function listOpenPositionTickers(db: CueDatabase): string[] {
   return rows.map((row) => row.ticker.toUpperCase());
 }
 
+export interface ResolvedSessionResult {
+  sessionDate: string;
+  results: MassiveGroupedBar[];
+  source: "FETCHED" | "CURRENT";
+  fallback: boolean;
+  legacyStale: boolean;
+}
+
+export interface ShadowIngestReceipt {
+  invocationId: string;
+  sessionDate: string;
+  completedAt: string;
+  source: "FETCHED" | "CURRENT";
+  fallback: boolean;
+  legacyStale: boolean;
+}
+
 async function run(argv: readonly string[] = process.argv): Promise<void> {
   const config = getConfig();
   const logger = createLogger();
@@ -504,8 +521,32 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
       logger,
     });
 
-    if (resolved === null) {
-      // Already current or explicit date resolved to no-op.
+    const emitShadowReceipt = (result: ResolvedSessionResult): void => {
+      if (singleTicker !== undefined) {
+        return;
+      }
+      const invocationId = process.env.CUE_SHADOW_INVOCATION_ID;
+      if (invocationId === undefined || invocationId.length === 0) {
+        return;
+      }
+      const receipt: ShadowIngestReceipt = {
+        invocationId,
+        sessionDate: result.sessionDate,
+        completedAt: new Date().toISOString(),
+        source: result.source,
+        fallback: result.fallback,
+        legacyStale: result.legacyStale,
+      };
+      try {
+        setPipelineState(db, "shadow:ingest_receipt", JSON.stringify(receipt));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(`ingest: shadow receipt write failed: ${msg}`);
+      }
+    };
+
+    if (resolved.source === "CURRENT") {
+      emitShadowReceipt(resolved);
       return;
     }
 
@@ -519,6 +560,7 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
       quorumTickers,
       requiredTickers,
     });
+    emitShadowReceipt(resolved);
 
     // Auto-backfill any gaps within the last 5 weekdays (handles transition day,
     // missed pipeline runs, etc.). Skipped when --ticker is set (single-ticker probe).
@@ -570,7 +612,7 @@ type FetchGroupedDailyFn = (input: {
  * API returns 0 bars or throws, fall back to T-1. After a T-1 fallback, set
  * `pipeline_state.last_ingest_was_stale` when that date already exists in `daily_prices`.
  *
- * Returns `null` when `daily_prices` is already current and `force` is false.
+ * Returns selected-session metadata for the current/no-op path too (source CURRENT).
  */
 async function resolveSessionDateAndResults(input: {
   db: CueDatabase;
@@ -581,7 +623,7 @@ async function resolveSessionDateAndResults(input: {
   tickersUpper: string[];
   logger: winston.Logger;
   fetchGroupedDailyFn?: FetchGroupedDailyFn;
-}): Promise<{ sessionDate: string; results: MassiveGroupedBar[] } | null> {
+}): Promise<ResolvedSessionResult> {
   const { db, apiKey, now, explicitDate, force, tickersUpper, logger } = input;
   const fetchBars = input.fetchGroupedDailyFn ?? fetchGroupedDaily;
 
@@ -592,10 +634,22 @@ async function resolveSessionDateAndResults(input: {
         sessionDate: explicitDate,
         tickerCount: tickersUpper.length,
       });
-      return null;
+      return {
+        sessionDate: explicitDate,
+        results: [],
+        source: "CURRENT",
+        fallback: false,
+        legacyStale: false,
+      };
     }
     const results = await fetchBars({ apiKey, dateString: explicitDate });
-    return { sessionDate: explicitDate, results };
+    return {
+      sessionDate: explicitDate,
+      results,
+      source: "FETCHED",
+      fallback: false,
+      legacyStale: false,
+    };
   }
 
   // Weekday estimate, not an exchange calendar: try the newest 3 ET weekdays
@@ -619,7 +673,13 @@ async function resolveSessionDateAndResults(input: {
         `daily_prices already current for ${isPrimary ? "T+0" : "fallback"} session; skipping Massive API`,
         { sessionDate: candidate, tickerCount: tickersUpper.length },
       );
-      return null;
+      return {
+        sessionDate: candidate,
+        results: [],
+        source: "CURRENT",
+        fallback: !isPrimary,
+        legacyStale: isPrimary ? false : dailyPricesHasAnyRowOnDate(db, candidate),
+      };
     }
 
     try {
@@ -632,7 +692,13 @@ async function resolveSessionDateAndResults(input: {
           markT1IngestStaleness(db, candidate);
           logger.info("ingest: using fallback session", { sessionDate: candidate });
         }
-        return { sessionDate: candidate, results };
+        return {
+          sessionDate: candidate,
+          results,
+          source: "FETCHED",
+          fallback: !isPrimary,
+          legacyStale: isPrimary ? false : dailyPricesHasAnyRowOnDate(db, candidate),
+        };
       }
       logger.info(`ingest: ${candidate} returned 0 bars; trying older weekday`);
     } catch (err: unknown) {

@@ -138,6 +138,11 @@ describe("resolveSessionDateAndResults staleness", () => {
     });
 
     expect(resolved?.sessionDate).toBe(t1);
+    expect(resolved).toMatchObject({
+      source: "FETCHED",
+      fallback: true,
+      legacyStale: true,
+    });
     expect(getPipelineState(db, "last_ingest_was_stale")).toBe("1");
     db.close();
   });
@@ -163,6 +168,11 @@ describe("resolveSessionDateAndResults staleness", () => {
     });
 
     expect(resolved?.sessionDate).toBe(t1);
+    expect(resolved).toMatchObject({
+      source: "FETCHED",
+      fallback: true,
+      legacyStale: false,
+    });
     expect(getPipelineState(db, "last_ingest_was_stale")).toBe("0");
     db.close();
   });
@@ -183,6 +193,11 @@ describe("resolveSessionDateAndResults staleness", () => {
     });
 
     expect(resolved?.sessionDate).toBe(t0);
+    expect(resolved).toMatchObject({
+      source: "FETCHED",
+      fallback: false,
+      legacyStale: false,
+    });
     expect(getPipelineState(db, "last_ingest_was_stale")).toBe("0");
     expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(1);
     expect(fetchGroupedDailyFn.mock.calls[0]![0].dateString).toBe(t0);
@@ -278,7 +293,7 @@ describe("resolveSessionDateAndResults weekday fallback", () => {
     db.close();
   });
 
-  it("returns null and marks stale when the fallback date is already current (no fallback fetch)", async () => {
+  it("returns CURRENT metadata and marks stale when the fallback date is already current (no fallback fetch)", async () => {
     const db = openMemoryDb();
     const now = new Date("2026-05-26T20:00:00-04:00");
     seedDateRow(db, "2026-05-25");
@@ -295,7 +310,13 @@ describe("resolveSessionDateAndResults weekday fallback", () => {
       fetchGroupedDailyFn,
     });
 
-    expect(resolved).toBeNull();
+    expect(resolved).toMatchObject({
+      sessionDate: "2026-05-25",
+      results: [],
+      source: "CURRENT",
+      fallback: true,
+      legacyStale: true,
+    });
     expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(1);
     expect(getPipelineState(db, "last_ingest_was_stale")).toBe("1");
     db.close();
@@ -339,6 +360,11 @@ describe("resolveSessionDateAndResults weekday fallback", () => {
 
     expect(resolved?.sessionDate).toBe("2026-05-22");
     expect(resolved?.results).toEqual([]);
+    expect(resolved).toMatchObject({
+      source: "FETCHED",
+      fallback: false,
+      legacyStale: false,
+    });
     expect(fetchGroupedDailyFn).toHaveBeenCalledTimes(1);
     db.close();
   });
