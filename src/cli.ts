@@ -356,7 +356,7 @@ program
 const executeStops = program
   .command("execute-stops")
   .description("Evaluate trailing stops / max-hold for OPEN positions (stop-day path only)")
-  .option("--dry-run", "reserved: no DB writes", false)
+  .option("--dry-run", "evaluate and log proposed changes only; no DB writes", false)
   .option(
     "--date <ymd>",
     "as-of session date YYYY-MM-DD (default: latest QQQ date in daily_prices)",
@@ -368,6 +368,9 @@ executeStops.action(
     const tail: string[] = [];
     if (o.date !== undefined && o.date.length > 0) {
       tail.push("--date", o.date);
+    }
+    if (o.dryRun) {
+      tail.push("--dry-run");
     }
     const { runExecuteStopsCli } = await import("./analysers/momentum-screener.js");
     runExecuteStopsCli(tail);

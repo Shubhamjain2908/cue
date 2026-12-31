@@ -16,14 +16,52 @@ import type { MassiveGroupedBar } from "../../src/ingestors/types.js";
 
 const { mockGet } = vi.hoisted(() => ({ mockGet: vi.fn() }));
 
-vi.mock("axios", () => ({
-  default: {
-    create: () => ({
-      get: mockGet,
-      interceptors: { response: { use: vi.fn() } },
-    }),
-  },
-}));
+// Minimal axios stand-in: transport (`mockGet`), `validateStatus` check, and the
+// response interceptor chain so retry logic can be exercised.
+vi.mock("axios", () => {
+  type Handler = (value: unknown) => unknown;
+  const create = (): unknown => {
+    const handlers: { fulfilled?: Handler; rejected?: Handler } = {};
+    const run = async (config: Record<string, unknown>): Promise<unknown> => {
+      let response: { status: number; data: unknown };
+      try {
+        response = (await mockGet(config.url, config)) as { status: number; data: unknown };
+      } catch (err) {
+        if (handlers.rejected !== undefined) {
+          return handlers.rejected(err);
+        }
+        throw err;
+      }
+      const validateStatus = config.validateStatus as ((status: number) => boolean) | undefined;
+      if (validateStatus !== undefined && !validateStatus(response.status)) {
+        const err = Object.assign(
+          new Error(`Request failed with status code ${String(response.status)}`),
+          { config, response },
+        );
+        if (handlers.rejected !== undefined) {
+          return handlers.rejected(err);
+        }
+        throw err;
+      }
+      return handlers.fulfilled !== undefined ? handlers.fulfilled(response) : response;
+    };
+    return Object.assign(
+      (config: Record<string, unknown>) => run(config),
+      {
+        get: (url: string, config: Record<string, unknown> = {}) => run({ ...config, url }),
+        interceptors: {
+          response: {
+            use: (fulfilled: Handler, rejected: Handler) => {
+              handlers.fulfilled = fulfilled;
+              handlers.rejected = rejected;
+            },
+          },
+        },
+      },
+    );
+  };
+  return { default: { create } };
+});
 
 function openMemoryDb(): InstanceType<typeof Database> {
   const db = new Database(":memory:");
@@ -130,7 +168,7 @@ describe("resolveSessionDateAndResults staleness", () => {
 
   it("sets last_ingest_was_stale=0 after successful T+0 ingest", async () => {
     const db = openMemoryDb();
-    const fetchGroupedDailyFn = vi.fn(async () => [sampleBar("QQQ")]);
+    const fetchGroupedDailyFn = vi.fn(async (_input: { dateString: string }) => [sampleBar("QQQ")]);
 
     const resolved = await resolveSessionDateAndResults({
       db,
@@ -220,13 +258,84 @@ describe("fetchGroupedDaily holiday handling", () => {
 
   it("still throws on non-200 HTTP status", async () => {
     mockGet.mockResolvedValue({
-      status: 503,
-      data: { error: "unavailable" },
+      status: 400,
+      data: { error: "bad request" },
     });
 
     await expect(fetchGroupedDaily({ apiKey: "key", dateString: "2026-06-18" })).rejects.toThrow(
-      "Massive grouped HTTP 503",
+      "Massive grouped HTTP 400",
     );
+    expect(mockGet).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("fetchGroupedDaily retry policy", () => {
+  const okBody = {
+    status: 200,
+    data: {
+      queryCount: 1,
+      resultsCount: 1,
+      status: "OK",
+      results: [sampleBar("QQQ")],
+    },
+  };
+
+  afterEach(() => {
+    mockGet.mockReset();
+    vi.useRealTimers();
+  });
+
+  it("retries a 503 through the interceptor and succeeds on the next attempt", async () => {
+    vi.useFakeTimers();
+    mockGet
+      .mockResolvedValueOnce({ status: 503, data: { error: "unavailable" } })
+      .mockResolvedValueOnce(okBody);
+
+    const pending = fetchGroupedDaily({ apiKey: "key", dateString: "2026-06-18" });
+    await vi.advanceTimersByTimeAsync(1000);
+    const bars = await pending;
+
+    expect(bars).toHaveLength(1);
+    expect(mockGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries 429 and 500 as well", async () => {
+    vi.useFakeTimers();
+    mockGet
+      .mockResolvedValueOnce({ status: 429, data: { error: "rate limit" } })
+      .mockResolvedValueOnce({ status: 500, data: { error: "server" } })
+      .mockResolvedValueOnce(okBody);
+
+    const pending = fetchGroupedDaily({ apiKey: "key", dateString: "2026-06-18" });
+    await vi.advanceTimersByTimeAsync(1000 + 2000);
+    const bars = await pending;
+
+    expect(bars).toHaveLength(1);
+    expect(mockGet).toHaveBeenCalledTimes(3);
+  });
+
+  it("gives up after 3 retries and keeps status/body diagnostics", async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue({ status: 500, data: { error: "boom" } });
+
+    const settled = fetchGroupedDaily({ apiKey: "key", dateString: "2026-06-18" }).catch(
+      (err: Error) => err,
+    );
+    await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000);
+    const err = await settled;
+
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("Massive grouped HTTP 500: {\"error\":\"boom\"}");
+    expect(mockGet).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not retry 403 (single attempt)", async () => {
+    mockGet.mockResolvedValue({ status: 403, data: { error: "forbidden" } });
+
+    await expect(fetchGroupedDaily({ apiKey: "key", dateString: "2026-06-18" })).rejects.toThrow(
+      "Massive grouped HTTP 403",
+    );
+    expect(mockGet).toHaveBeenCalledTimes(1);
   });
 });
 

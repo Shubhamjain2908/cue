@@ -306,9 +306,22 @@ async function fetchGroupedDaily(input: {
 }): Promise<MassiveGroupedBar[]> {
   const url = buildGroupedDailyUrl(input.dateString, input.apiKey);
   const httpClient = createHttpClient();
-  const http = await httpClient.get<unknown>(url, {
-    validateStatus: () => true,
-  });
+  let http: import("axios").AxiosResponse<unknown>;
+  try {
+    http = await httpClient.get<unknown>(url, {
+      // Reject retryable statuses so the response interceptor retries them (1s/2s/4s).
+      // Other non-200 statuses (e.g. 403) also reject, with one attempt.
+      validateStatus: (status) => status === 200 || !RETRYABLE_STATUS_CODES.has(status),
+    });
+  } catch (err: unknown) {
+    const axiosErr = err as import("axios").AxiosError;
+    if (axiosErr.response !== undefined) {
+      throw new Error(
+        `Massive grouped HTTP ${String(axiosErr.response.status)}: ${JSON.stringify(axiosErr.response.data)}`,
+      );
+    }
+    throw err;
+  }
   if (http.status !== 200) {
     throw new Error(`Massive grouped HTTP ${String(http.status)}: ${JSON.stringify(http.data)}`);
   }

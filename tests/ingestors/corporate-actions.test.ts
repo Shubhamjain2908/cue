@@ -346,6 +346,52 @@ describe("adjustSplitsForOpenPositions", () => {
     db.close();
   });
 
+  it("adjusts only positions entered before ex-date (pre / same-day / post-entry split)", async () => {
+    const db = openMemoryDb();
+    const exDate = "2024-06-05";
+    const yf = mockChart({
+      "1717545600": {
+        date: new Date(`${exDate}T00:00:00.000Z`),
+        numerator: 2,
+        denominator: 1,
+        splitRatio: "2:1",
+      },
+    });
+
+    const seedAt = (ticker: string, entryDate: string): number => {
+      insertSignal(db, { ...sampleSignal, ticker, date: entryDate, price: 100 });
+      const signalId = (
+        db.prepare(`SELECT id FROM signals WHERE ticker = ?`).get(ticker) as { id: number }
+      ).id;
+      const { lastInsertRowid } = insertPosition(db, {
+        signalId,
+        entryDate,
+        entryPrice: 100,
+        status: "OPEN",
+      });
+      return Number(lastInsertRowid);
+    };
+    const preId = seedAt("PRE", "2024-06-04");
+    const sameId = seedAt("SAME", exDate);
+    const postId = seedAt("POST", "2024-06-06");
+
+    await adjustSplitsForOpenPositions(db, yf, silentLogger());
+
+    const entryPrice = (id: number): number =>
+      (db.prepare(`SELECT entry_price FROM positions WHERE id = ?`).get(id) as { entry_price: number })
+        .entry_price;
+    expect(entryPrice(preId)).toBe(50);
+    expect(entryPrice(sameId)).toBe(100);
+    expect(entryPrice(postId)).toBe(100);
+
+    const signalPrice = (ticker: string): number =>
+      (db.prepare(`SELECT price FROM signals WHERE ticker = ?`).get(ticker) as { price: number }).price;
+    expect(signalPrice("PRE")).toBe(50);
+    expect(signalPrice("SAME")).toBe(100);
+    expect(signalPrice("POST")).toBe(100);
+    db.close();
+  });
+
   it("applies a 1:10 reverse split by multiplying price levels by 10", async () => {
     const db = openMemoryDb();
     const exDate = "2024-06-06";

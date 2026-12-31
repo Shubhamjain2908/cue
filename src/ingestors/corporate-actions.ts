@@ -189,10 +189,10 @@ export async function adjustSplitsForOpenPositions(
           SELECT p.id
           FROM positions p
           JOIN signals s ON s.id = p.signal_id
-          WHERE s.ticker = @ticker AND p.status = 'OPEN'
+          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND p.entry_date < @exDate
         )
       `,
-      ).run({ ticker: params.ticker, factor: params.factor });
+      ).run({ ticker: params.ticker, factor: params.factor, exDate: params.exDate });
 
       db.prepare(
         `
@@ -205,10 +205,10 @@ export async function adjustSplitsForOpenPositions(
           SELECT p.signal_id
           FROM positions p
           JOIN signals s ON s.id = p.signal_id
-          WHERE s.ticker = @ticker AND p.status = 'OPEN'
+          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND p.entry_date < @exDate
         )
       `,
-      ).run({ ticker: params.ticker, factor: params.factor });
+      ).run({ ticker: params.ticker, factor: params.factor, exDate: params.exDate });
 
       const dailyPriceRows = adjustDailyPricesBeforeExDate(db, {
         ticker: params.ticker,

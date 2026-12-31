@@ -86,7 +86,7 @@ describe("db queries", () => {
     const dup = insertSignal(db, sampleSignal);
     expect(dup.changes).toBe(0);
     expect(cueLogger.warn).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(cueLogger.warn).mock.calls[0]![0] as string).toContain("UNIQUE collision");
+    expect(cueLogger.warn).toHaveBeenCalledWith(expect.stringContaining("UNIQUE collision"));
     const count = db.prepare(`SELECT COUNT(*) AS c FROM signals`).get() as { c: number };
     expect(count.c).toBe(1);
     db.close();
