@@ -368,7 +368,21 @@ function insertGroupedSessionRows(input: {
   const quorumSet = input.quorumTickers ?? tickerMask;
   const expectedMaskCount = input.quorumTickers !== undefined ? quorumSet.size : input.expectedMaskCount;
 
-  const matched = rows.filter((r) => tickerMask.has(r.T.toUpperCase()));
+  // Only usable bars count toward coverage and get written. A zero/negative OHLC bar
+  // must not satisfy quorum or block a later retry via ON CONFLICT DO NOTHING.
+  const usableRows = rows.filter(
+    (r) =>
+      Number.isFinite(r.o) && r.o > 0 &&
+      Number.isFinite(r.h) && r.h > 0 &&
+      Number.isFinite(r.l) && r.l > 0 &&
+      Number.isFinite(r.c) && r.c > 0,
+  );
+  if (usableRows.length !== rows.length) {
+    logger.warn(
+      `Grouped ingest: skipped ${String(rows.length - usableRows.length)} unusable bar(s) (non-positive OHLC) for ${sessionDate}.`,
+    );
+  }
+  const matched = usableRows.filter((r) => tickerMask.has(r.T.toUpperCase()));
   const presentTickers = new Set(matched.map((r) => r.T.toUpperCase()));
   // Distinct universe symbols only: duplicate rows or held-only names must not inflate quorum.
   const matchedQuorumCount = [...presentTickers].filter((t) => quorumSet.has(t)).length;

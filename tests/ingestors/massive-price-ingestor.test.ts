@@ -409,6 +409,26 @@ describe("insertGroupedSessionRows coverage guards", () => {
     expect(count).toBe(universe.length + 1);
     db.close();
   });
+
+  it("rejects a required held bar with non-positive OHLC and writes zero rows", () => {
+    const db = openMemoryDb();
+    const badHeld: MassiveGroupedBar = { T: "HELD", o: 0, h: 0, l: 0, c: 0, v: 100 };
+    expect(() => run(db, [...universe.map(sampleBar), badHeld], { held: ["HELD"] })).toThrow(
+      "missing required tickers: HELD",
+    );
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
+
+  it("does not count a zero-open universe bar toward quorum and writes zero rows", () => {
+    const db = openMemoryDb();
+    const badAaa: MassiveGroupedBar = { T: "AAA", o: 0, h: 1, l: 1, c: 1, v: 100 };
+    // 4 usable universe symbols (BBB,CCC,DDD,QQQ) = 4/6 = 67% < 80%; count usable bars only.
+    const rows = [badAaa, ...["BBB", "CCC", "DDD", "QQQ"].map(sampleBar)];
+    expect(() => run(db, rows)).toThrow("Ingestion aborted");
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM daily_prices`).get() as { c: number }).c).toBe(0);
+    db.close();
+  });
 });
 
 describe("fetchGroupedDaily holiday handling", () => {

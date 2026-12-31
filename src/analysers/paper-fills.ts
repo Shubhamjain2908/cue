@@ -38,6 +38,7 @@ interface PendingExitRow {
   decisionDate: string;
   reason: string;
   entryPrice: number;
+  pendingExitLate: number;
 }
 
 interface NextBar {
@@ -142,7 +143,8 @@ export function settlePendingExits(db: SqliteConnection, asOf?: string): number 
          s.ticker AS ticker,
          p.exit_decision_date AS decisionDate,
          p.pending_exit_reason AS reason,
-         p.entry_price AS entryPrice
+         p.entry_price AS entryPrice,
+         p.pending_exit_late AS pendingExitLate
        FROM positions p
        JOIN signals s ON s.id = p.signal_id
        WHERE p.status = 'OPEN'
@@ -155,7 +157,13 @@ export function settlePendingExits(db: SqliteConnection, asOf?: string): number 
   let settled = 0;
   for (const row of pending) {
     const bar = nextBarAfter(db, row.ticker, row.decisionDate, asOf);
-    if (bar === undefined || !Number.isFinite(bar.open) || bar.open <= 0) {
+    if (
+      bar === undefined ||
+      !Number.isFinite(bar.open) ||
+      bar.open <= 0 ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0
+    ) {
       continue;
     }
     const fillPrice = bar.open * SELL_SLIPPAGE;
@@ -190,7 +198,11 @@ export function settlePendingExits(db: SqliteConnection, asOf?: string): number 
       signalType: "MOMENTUM",
       price: fillPrice,
     });
-    const late = asOf !== undefined && compareIsoDate(bar.date, asOf) < 0;
+    // Suppress when the decision was discovered retrospectively (catch-up) or the
+    // fill predates the run session. Do not infer catch-up from fillDate alone.
+    const late =
+      row.pendingExitLate === 1 ||
+      (asOf !== undefined && compareIsoDate(bar.date, asOf) < 0);
     if (ins.changes > 0 && late) {
       markSignalAlerted(db, Number(ins.lastInsertRowid));
       cueLogger.warn(

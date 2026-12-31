@@ -476,7 +476,9 @@ export function runLiveScreen(
   `);
   const recordExitDecisionStmt = db.prepare(`
     UPDATE positions
-    SET exit_decision_date = @decisionDate, pending_exit_reason = @reason
+    SET exit_decision_date = @decisionDate,
+        pending_exit_reason = @reason,
+        pending_exit_late = @pendingExitLate
     WHERE id = @positionId
       AND status = 'OPEN'
       AND exit_decision_date IS NULL
@@ -586,6 +588,8 @@ export function runLiveScreen(
         positionId,
         decisionDate: decision.decisionDate,
         reason: decision.reason,
+        // Decision dated before the run session is retrospective (catch-up).
+        pendingExitLate: decision.decisionDate < asOf ? 1 : 0,
       });
       cueLogger.info(
         `screen: exit decision ${pos.ticker} #${String(positionId)} reason=${decision.reason} decisionDate=${decision.decisionDate}`,
@@ -603,7 +607,22 @@ export function runLiveScreen(
     }
 
     const openCap = Math.min(appCfg.MAX_POSITIONS, effectiveTopN);
-    let openSlots = listOpenPositions(db).length;
+    // A same-session pending exit frees its slot for a replacement entry: both fill at
+    // the next bar open. Older unfilled pending exits (missing exit quote) keep their
+    // slot so exposure cannot exceed the cap.
+    let openSlots: number;
+    if (dryRun) {
+      const freshExitIds = new Set(
+        [...decisionByPosition.entries()]
+          .filter(([, decision]) => decision.decisionDate === asOf)
+          .map(([positionId]) => positionId),
+      );
+      openSlots = openRows.filter(
+        (pos) => pos.exitDecisionDate !== asOf && !freshExitIds.has(pos.positionId),
+      ).length;
+    } else {
+      openSlots = listOpenPositions(db).filter((pos) => pos.exitDecisionDate !== asOf).length;
+    }
     const proposedBuys = new Set<string>();
     const rankedLen = fullRanked.length;
     for (const rankEntry of fullRanked.slice(0, effectiveTopN)) {

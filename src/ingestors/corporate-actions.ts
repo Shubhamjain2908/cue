@@ -189,7 +189,7 @@ export async function adjustSplitsForOpenPositions(
           SELECT p.id
           FROM positions p
           JOIN signals s ON s.id = p.signal_id
-          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND p.entry_date < @exDate
+          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND COALESCE(p.entry_fill_date, p.entry_date) < @exDate
         )
       `,
       ).run({ ticker: params.ticker, factor: params.factor, exDate: params.exDate });
@@ -205,7 +205,7 @@ export async function adjustSplitsForOpenPositions(
           SELECT p.signal_id
           FROM positions p
           JOIN signals s ON s.id = p.signal_id
-          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND p.entry_date < @exDate
+          WHERE s.ticker = @ticker AND p.status = 'OPEN' AND COALESCE(p.entry_fill_date, p.entry_date) < @exDate
         )
       `,
       ).run({ ticker: params.ticker, factor: params.factor, exDate: params.exDate });

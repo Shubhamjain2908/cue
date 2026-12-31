@@ -327,7 +327,13 @@ export function renderHtml(payload: DashboardPayload): string {
         '<p style="color:var(--muted);margin:0">No trades closed yet.</p>' +
         formatBacktestRef(btRef);
     } else {
-      livePerfHtml = fmtPerfTable('Overall (excludes rotation drops)', lp, true);
+      if (lp.closed_trades > 0) {
+        livePerfHtml = fmtPerfTable('Overall (excludes rotation drops)', lp, true);
+      } else {
+        livePerfHtml =
+          '<p style="color:var(--muted);margin:0">No trades closed yet (excludes rotation drops).</p>' +
+          formatBacktestRef(btRef);
+      }
       livePerfHtml += fmtPerfTable('Overall (incl. rotation drops)', lpAll, false);
 
       livePerfHtml += '<h3 style="font-size:0.9rem;font-weight:600;margin:20px 0 12px">P&amp;L by confidence tier</h3>';

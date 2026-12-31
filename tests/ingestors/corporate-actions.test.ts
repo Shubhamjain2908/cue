@@ -392,6 +392,58 @@ describe("adjustSplitsForOpenPositions", () => {
     db.close();
   });
 
+  it("uses entry_fill_date over entry_date for split eligibility", async () => {
+    const db = openMemoryDb();
+    const exDate = "2024-06-05";
+    const yf = mockChart({
+      "1717545600": {
+        date: new Date(`${exDate}T00:00:00.000Z`),
+        numerator: 2,
+        denominator: 1,
+        splitRatio: "2:1",
+      },
+    });
+    insertSignal(db, { ...sampleSignal, ticker: "FILL", date: "2024-06-04", price: 100 });
+    const signalId = (
+      db.prepare(`SELECT id FROM signals WHERE ticker = 'FILL'`).get() as { id: number }
+    ).id;
+    const { lastInsertRowid } = insertPosition(db, {
+      signalId,
+      entryDate: "2024-06-04",
+      entryPrice: 100,
+      status: "OPEN",
+      decisionDate: "2024-06-04",
+      entryFillDate: exDate,
+    });
+    const positionId = Number(lastInsertRowid);
+    db.prepare(
+      `UPDATE positions SET current_stop_loss = 90, highest_close_since_entry = 100 WHERE id = ?`,
+    ).run(positionId);
+
+    await adjustSplitsForOpenPositions(db, yf, silentLogger());
+
+    const position = db
+      .prepare(
+        `SELECT entry_price, current_stop_loss, highest_close_since_entry FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      entry_price: number;
+      current_stop_loss: number;
+      highest_close_since_entry: number;
+    };
+    expect(position.entry_price).toBe(100);
+    expect(position.current_stop_loss).toBe(90);
+    expect(position.highest_close_since_entry).toBe(100);
+
+    const signal = db
+      .prepare(`SELECT price, atr14, initial_atr_stop FROM signals WHERE id = ?`)
+      .get(signalId) as { price: number; atr14: number; initial_atr_stop: number };
+    expect(signal.price).toBe(100);
+    expect(signal.atr14).toBe(4);
+    expect(signal.initial_atr_stop).toBe(180);
+    db.close();
+  });
+
   it("applies a 1:10 reverse split by multiplying price levels by 10", async () => {
     const db = openMemoryDb();
     const exDate = "2024-06-06";
