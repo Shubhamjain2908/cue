@@ -928,4 +928,121 @@ describe("runLiveScreen explicit paper fills and exit chronology", () => {
     expect(sell.alerted).toBe(1);
     db.close();
   });
+
+  it("suppresses the alert when a retrospective breach first fills on the run session", () => {
+    const db = openTestDb();
+    const asOf = seedFlatUniverse(db, {});
+    const entryDate = qqqDateOffset(db, asOf, 30);
+    const positionId = seedLegacyPosition(db, { entryDate, entryPrice: 100, stop: 90 });
+    const d1 = qqqDateOffset(db, asOf, 1);
+    db.prepare(`UPDATE daily_prices SET close = 80 WHERE ticker = 'AAA' AND date = ?`).run(d1);
+    db.prepare(`UPDATE daily_prices SET open = 79 WHERE ticker = 'AAA' AND date = ?`).run(asOf);
+
+    runLiveScreen(db, "stop", { asOf });
+
+    const pos = db
+      .prepare(
+        `SELECT status, exit_decision_date, exit_date, exit_fill_date, pending_exit_late FROM positions WHERE id = ?`,
+      )
+      .get(positionId) as {
+      status: string;
+      exit_decision_date: string | null;
+      exit_date: string | null;
+      exit_fill_date: string | null;
+      pending_exit_late: number;
+    };
+    expect(pos.status).toBe("CLOSED");
+    expect(pos.exit_decision_date).toBe(d1);
+    expect(pos.exit_fill_date).toBe(asOf);
+    expect(pos.exit_date).toBe(asOf);
+    expect(pos.pending_exit_late).toBe(1);
+
+    const sell = db
+      .prepare(`SELECT date, alerted FROM signals WHERE ticker = 'AAA' AND signal = 'SELL'`)
+      .get() as { date: string; alerted: number };
+    expect(sell.date).toBe(asOf);
+    // Decision was discovered late even though the fill date equals the run session.
+    expect(sell.alerted).toBe(1);
+    db.close();
+  });
+
+  it("queues the incoming top-3 name when a full book drops one name at rebalance", () => {
+    const db = openTestDb();
+    seedUniverse(db, "2099-12-31");
+    const asOf = latestQqqDate(db);
+    const entryDate = qqqDateOffset(db, asOf, 5);
+    insertOpenPosition(db, { ticker: "AAA", entryDate, entryPrice: 100, initialAtrStop: 90 });
+    insertOpenPosition(db, { ticker: "BBB", entryDate, entryPrice: 100, initialAtrStop: 90 });
+    const { positionId: dropId } = insertOpenPosition(db, {
+      ticker: "HHH",
+      entryDate,
+      entryPrice: 100,
+      initialAtrStop: 90,
+    });
+
+    runLiveScreen(db, "rebalance", { asOf });
+
+    const dropped = db
+      .prepare(
+        `SELECT status, exit_decision_date, pending_exit_reason, pending_exit_late FROM positions WHERE id = ?`,
+      )
+      .get(dropId) as {
+      status: string;
+      exit_decision_date: string | null;
+      pending_exit_reason: string | null;
+      pending_exit_late: number;
+    };
+    expect(dropped.status).toBe("OPEN");
+    expect(dropped.exit_decision_date).toBe(asOf);
+    expect(dropped.pending_exit_reason).toBe("REBALANCE_DROP");
+    expect(dropped.pending_exit_late).toBe(0);
+
+    const buy = db
+      .prepare(
+        `SELECT s.ticker, p.exit_decision_date
+         FROM signals s
+         JOIN positions p ON p.signal_id = s.id
+         WHERE s.signal = 'BUY' AND s.date = ? AND s.ticker = 'CCC'`,
+      )
+      .get(asOf) as { ticker: string; exit_decision_date: string | null } | undefined;
+    expect(buy).toBeDefined();
+    expect(buy?.exit_decision_date).toBeNull();
+    db.close();
+  });
+
+  it("keeps the slot occupied when an older pending exit has no exit quote", () => {
+    const db = openTestDb();
+    seedUniverse(db, "2099-12-31");
+    const asOf = latestQqqDate(db);
+    const entryDate = qqqDateOffset(db, asOf, 5);
+    insertOpenPosition(db, { ticker: "AAA", entryDate, entryPrice: 100, initialAtrStop: 90 });
+    insertOpenPosition(db, { ticker: "BBB", entryDate, entryPrice: 100, initialAtrStop: 90 });
+    const { positionId: dropId } = insertOpenPosition(db, {
+      ticker: "HHH",
+      entryDate,
+      entryPrice: 100,
+      initialAtrStop: 90,
+    });
+    const staleDecision = qqqDateOffset(db, asOf, 1);
+    db.prepare(
+      `UPDATE positions
+       SET exit_decision_date = ?, pending_exit_reason = 'REBALANCE_DROP', pending_exit_late = 0
+       WHERE id = ?`,
+    ).run(staleDecision, dropId);
+    // Remove HHH bars after the decision date so the pending exit cannot fill.
+    db.prepare(`DELETE FROM daily_prices WHERE ticker = 'HHH' AND date > ?`).run(staleDecision);
+
+    runLiveScreen(db, "rebalance", { asOf });
+
+    const buyCount = db
+      .prepare(`SELECT COUNT(*) AS c FROM signals WHERE signal = 'BUY' AND date = ?`)
+      .get(asOf) as { c: number };
+    expect(buyCount.c).toBe(0);
+    const dropped = db
+      .prepare(`SELECT status, exit_fill_date FROM positions WHERE id = ?`)
+      .get(dropId) as { status: string; exit_fill_date: string | null };
+    expect(dropped.status).toBe("OPEN");
+    expect(dropped.exit_fill_date).toBeNull();
+    db.close();
+  });
 });

@@ -15,6 +15,7 @@ import { setPipelineState } from "../db/queries.js";
 import { openCueDb, type CueDatabase } from "../db/provider.js";
 import { parseOptionalYmdFromArgv } from "../cli/ymd-arg.js";
 import { addCalendarDays } from "../shared/date-utils.js";
+import { LIVE_POSITION_CAP } from "../shared/constants.js";
 import {
   loadUniverseTickers,
   tryLoadUniverseMeta,
@@ -368,7 +369,21 @@ function insertGroupedSessionRows(input: {
   const quorumSet = input.quorumTickers ?? tickerMask;
   const expectedMaskCount = input.quorumTickers !== undefined ? quorumSet.size : input.expectedMaskCount;
 
-  const matched = rows.filter((r) => tickerMask.has(r.T.toUpperCase()));
+  // Only usable bars count toward coverage and get written. A zero/negative OHLC bar
+  // must not satisfy quorum or block a later retry via ON CONFLICT DO NOTHING.
+  const usableRows = rows.filter(
+    (r) =>
+      Number.isFinite(r.o) && r.o > 0 &&
+      Number.isFinite(r.h) && r.h > 0 &&
+      Number.isFinite(r.l) && r.l > 0 &&
+      Number.isFinite(r.c) && r.c > 0,
+  );
+  if (usableRows.length !== rows.length) {
+    logger.warn(
+      `Grouped ingest: skipped ${String(rows.length - usableRows.length)} unusable bar(s) (non-positive OHLC) for ${sessionDate}.`,
+    );
+  }
+  const matched = usableRows.filter((r) => tickerMask.has(r.T.toUpperCase()));
   const presentTickers = new Set(matched.map((r) => r.T.toUpperCase()));
   // Distinct universe symbols only: duplicate rows or held-only names must not inflate quorum.
   const matchedQuorumCount = [...presentTickers].filter((t) => quorumSet.has(t)).length;
@@ -526,7 +541,10 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
         const { restampPendingEntryFills } = await import(
           "../analysers/restamp-entry-fills.js"
         );
-        const count = restampPendingEntryFills(db);
+        const count = restampPendingEntryFills(db, {
+          asOf: resolved.sessionDate,
+          maxOpenPositions: Math.min(config.MAX_POSITIONS, LIVE_POSITION_CAP),
+        });
         if (count > 0) {
           logger.info(`ingest: restamped ${String(count)} position(s) to next-bar open`);
         }

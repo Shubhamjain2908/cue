@@ -6,6 +6,7 @@ ALTER TABLE positions ADD COLUMN entry_fill_date TEXT;
 ALTER TABLE positions ADD COLUMN exit_decision_date TEXT;
 ALTER TABLE positions ADD COLUMN exit_fill_date TEXT;
 ALTER TABLE positions ADD COLUMN pending_exit_reason TEXT;
+ALTER TABLE positions ADD COLUMN pending_exit_late INTEGER NOT NULL DEFAULT 0;
 
 UPDATE positions
 SET
