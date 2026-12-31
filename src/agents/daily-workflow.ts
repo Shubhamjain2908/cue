@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 import { createCueLogger } from "../cli/cue-logger.js";
-import { getConfig } from "../config/index.js";
+import { getConfig, getShadowConfig } from "../config/index.js";
 import {
   CUE_LOCALE,
   CUE_TIME_ZONE,
@@ -68,6 +69,13 @@ export const PIPELINE_STEPS: PipelineStep[] = [
     runOn: "both",
     forwardArgs: ["--mode"],
   },
+  {
+    name: "shadow-run",
+    cueArgs: ["shadow:run"],
+    critical: false,
+    runOn: "both",
+    forwardArgs: ["--mode"],
+  },
 ];
 
 const logger = createCueLogger("pipeline");
@@ -129,8 +137,15 @@ export function detectRunMode(input?: DetectRunModeInput): "rebalance" | "stop" 
   return dow === REBALANCE_DAY_OF_WEEK ? "rebalance" : "stop";
 }
 
-export function stepsForMode(mode: "rebalance" | "stop"): PipelineStep[] {
-  return PIPELINE_STEPS.filter((s) => s.runOn === "both" || s.runOn === mode);
+export function stepsForMode(
+  mode: "rebalance" | "stop",
+  shadowEnabled: boolean = getShadowConfig().enabled,
+): PipelineStep[] {
+  return PIPELINE_STEPS.filter(
+    (s) =>
+      (s.runOn === "both" || s.runOn === mode) &&
+      (s.name !== "shadow-run" || shadowEnabled),
+  );
 }
 
 /** Expands registry `forwardArgs` (e.g. `--mode` placeholder → `--mode stop`). */
@@ -166,15 +181,23 @@ export function runPipelineWithSteps(
   const spawnImpl = deps.spawn ?? spawnSync;
   const skippedSteps: string[] = [];
   const t0 = Date.now();
+  const shadowInvocationId = steps.some((s) => s.name === "shadow-run")
+    ? randomUUID()
+    : undefined;
   logger.info(
     `pipeline_start mode=${mode} steps=${steps.map((s) => s.name).join(",")} ts=${new Date().toISOString()}`,
   );
 
   for (const step of steps) {
     logger.info(`step_start name=${step.name} mode=${mode} ts=${new Date().toISOString()}`);
+    const stepEnv =
+      shadowInvocationId !== undefined &&
+      (step.name === "ingest" || step.name === "shadow-run")
+        ? { ...process.env, CUE_SHADOW_INVOCATION_ID: shadowInvocationId }
+        : process.env;
     const result = spawnImpl("pnpm", pnpmRunArgs(step, mode), {
       stdio: "inherit",
-      env: process.env,
+      env: stepEnv,
       cwd: process.cwd(),
     });
     const storedExit = result.status === null ? -1 : result.status;

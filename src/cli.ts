@@ -85,6 +85,7 @@ Subcommands (run \`pnpm run cue --help\` or \`pnpm run cue <name> --help\` for f
   execute-stops        Stop-day path: trailing stops, high-water, stop-outs (no rebalance BUYs)
   restamp-entry-fills  Restamp open positions' entry price from signal close to next-bar open
   run-all              Run full pipeline once (subprocess chain, same as scheduled window)
+  shadow:run           Phase 2 shadow run (default off; capture, macro, seal, regime)
   schedule             Scheduler daemon (Tue–Sat 06:00–06:10 ET stop; Sun rebalance 06:00–06:10 ET)
   healthcheck          Post-pipeline verification + Telegram alert (after morning window)
   doctor               Config + DB + env presence diagnostics
@@ -406,6 +407,25 @@ backtestRolling.action(
       perturb: o.perturb,
       persist: o.persist,
       report: o.report,
+    });
+  }),
+);
+
+const shadowRun = program
+  .command("shadow:run")
+  .description("Phase 2 shadow run (default off): capture, macro, seal, regime")
+  .requiredOption("--mode <mode>", "rebalance | stop")
+  .option("--resume <run-key>", "resume an unsealed or partially completed run")
+  .option("--through <stage>", "stop after this stage (manual diagnostics only)");
+
+shadowRun.action(
+  wrap("shadow:run", async () => {
+    const o = shadowRun.opts<{ mode: string; resume?: string; through?: string }>();
+    const { runShadowCli } = await import("./agents/shadow-workflow.js");
+    await runShadowCli({
+      mode: o.mode as "rebalance" | "stop",
+      resume: o.resume,
+      through: o.through,
     });
   }),
 );

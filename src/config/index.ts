@@ -64,6 +64,45 @@ const baseEnvSchema = z.object({
     .default("info"),
 });
 
+/** Shadow flags accept only literal "0"/"1"; unset means false. Malformed keys disable the flag. */
+export const shadowEnvSchema = z.object({
+  CUE_SHADOW_ENABLED: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_MACRO: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_VOL_DIAGNOSTICS: z.enum(["0", "1"]).optional(),
+});
+
+export type ShadowEnv = z.infer<typeof shadowEnvSchema>;
+
+export interface ShadowConfig {
+  readonly enabled: boolean;
+  readonly macro: boolean;
+  readonly volDiagnostics: boolean;
+  readonly malformedKeys: readonly string[];
+}
+
+/** Parse only shadow env keys. Never throws and never calls getConfig(). */
+export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowConfig {
+  const malformedKeys: string[] = [];
+  const readFlag = (key: keyof ShadowEnv): boolean => {
+    const raw = env[key];
+    if (raw === undefined || raw === "") {
+      return false;
+    }
+    if (raw === "1") {
+      return true;
+    }
+    if (raw === "0") {
+      return false;
+    }
+    malformedKeys.push(key);
+    return false;
+  };
+  const enabled = readFlag("CUE_SHADOW_ENABLED");
+  const macro = readFlag("CUE_SHADOW_MACRO");
+  const volDiagnostics = readFlag("CUE_SHADOW_VOL_DIAGNOSTICS");
+  return { enabled, macro, volDiagnostics, malformedKeys };
+}
+
 export type LlmProviderKey = z.infer<typeof providerKeySchema>;
 
 export type AppConfig = z.infer<typeof baseEnvSchema> & SignalThresholds;

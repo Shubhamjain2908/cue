@@ -11,6 +11,27 @@ export function parseIsoUtcMs(iso: string): number {
   return Date.UTC(y!, m! - 1, d!);
 }
 
+/** True when `iso` is a real calendar date in YYYY-MM-DD form. */
+export function isValidIsoDate(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    return false;
+  }
+  const ms = parseIsoUtcMs(iso);
+  if (!Number.isFinite(ms)) {
+    return false;
+  }
+  const dt = new Date(ms);
+  const y = String(dt.getUTCFullYear()).padStart(4, "0");
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}` === iso;
+}
+
+/** Calendar days from `fromIso` to `toIso` (positive when `toIso` is later). */
+export function isoCalendarDaysBetween(fromIso: string, toIso: string): number {
+  return Math.round((parseIsoUtcMs(toIso) - parseIsoUtcMs(fromIso)) / 86_400_000);
+}
+
 /** Add `days` calendar days to an ISO date string, returns new YYYY-MM-DD. */
 export function addCalendarDays(iso: string, days: number): string {
   const ms = parseIsoUtcMs(iso) + days * 86_400_000;
