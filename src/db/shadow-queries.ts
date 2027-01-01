@@ -416,6 +416,13 @@ export function sealRun(db: CueDatabase, runId: number, cutoff: string): RunCont
     policy: {
       macro: shadowConfig.macro,
       volDiagnostics: shadowConfig.volDiagnostics,
+      sec: shadowConfig.sec,
+      secFacts: shadowConfig.secFacts,
+      finra: shadowConfig.finra,
+      candidates: shadowConfig.candidates,
+      sectors: shadowConfig.sectors,
+      regimePolicyVersion: "us-regime-v1",
+      candidatePolicyVersion: "candidate-v1",
     },
     evidence: selected.map((row) => ({
       source: row.source,
@@ -455,4 +462,95 @@ export function getRunContextByKey(db: CueDatabase, runKey: string): RunContext 
     .prepare(`SELECT id FROM shadow_pipeline_runs WHERE run_key = ?`)
     .get(runKey) as { id: number } | undefined;
   return row === undefined ? null : loadRunContext(db, row.id);
+}
+
+export interface ShadowBar {
+  sessionDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+/** Load frozen run bars grouped by ticker, ordered by session date ascending. */
+export function listRunBars(db: CueDatabase, runId: number): Map<string, ShadowBar[]> {
+  const rows = db
+    .prepare(
+      `SELECT ticker, session_date, open, high, low, close, volume
+       FROM shadow_run_bars WHERE run_id = ?
+       ORDER BY ticker ASC, session_date ASC`,
+    )
+    .all(runId) as Array<{
+    ticker: string;
+    session_date: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }>;
+  const byTicker = new Map<string, ShadowBar[]>();
+  for (const row of rows) {
+    const list = byTicker.get(row.ticker) ?? [];
+    list.push({
+      sessionDate: row.session_date,
+      open: row.open,
+      high: row.high,
+      low: row.low,
+      close: row.close,
+      volume: row.volume,
+    });
+    byTicker.set(row.ticker, list);
+  }
+  return byTicker;
+}
+
+/** Load every evidence row linked to a run, ordered by id ascending. */
+export function listAllRunEvidence(db: CueDatabase, runId: number): EvidenceRow[] {
+  const rows = db
+    .prepare(
+      `SELECT e.id, e.source, e.source_key, e.revision, e.kind, e.subject,
+              e.session_date, e.available_at, e.observed_at, e.source_url, e.payload_json
+       FROM shadow_run_evidence re
+       JOIN shadow_evidence e ON e.id = re.evidence_id
+       WHERE re.run_id = ?
+       ORDER BY e.id ASC`,
+    )
+    .all(runId) as EvidenceDbRow[];
+  return rows.map(toEvidenceRow);
+}
+
+export type FeedReceiptStatus = "OK" | "NOT_PUBLISHED" | "FAILED" | "DISABLED" | "CACHED";
+
+export interface FeedReceiptInput {
+  runId: number;
+  source: string;
+  requestKey: string;
+  status: FeedReceiptStatus;
+  observedAt: string;
+  httpStatus?: number;
+  reason?: string;
+  details?: Record<string, unknown>;
+}
+
+/** Append a feed receipt for a shadow run. No secret values in requestKey or details. */
+export function putFeedReceipt(db: CueDatabase, input: FeedReceiptInput): void {
+  if (!isUtcTimestamp(input.observedAt)) {
+    throw new Error("putFeedReceipt: observedAt must be an ISO UTC timestamp");
+  }
+  db.prepare(
+    `INSERT OR IGNORE INTO shadow_feed_receipts
+       (run_id, source, request_key, status, observed_at, http_status, reason, details_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.runId,
+    input.source,
+    input.requestKey,
+    input.status,
+    input.observedAt,
+    input.httpStatus ?? null,
+    input.reason ?? null,
+    canonicalJson(input.details ?? {}),
+  );
 }

@@ -8,6 +8,7 @@ import { execSync } from "node:child_process";
 import { z } from "zod";
 
 import { computeRegime, persistRegime } from "../analysers/regime.js";
+import { buildCandidates } from "../strategies/candidates.js";
 import { cueLogger } from "../cli/cue-logger.js";
 import { formatEtYmd } from "../config/cue-timezone.js";
 import { getConfig, getShadowConfig } from "../config/index.js";
@@ -27,10 +28,13 @@ import {
   isValidIsoDate,
 } from "../shared/date-utils.js";
 import { collectUsMacro } from "../ingestors/us-macro.js";
+import { collectSecEvents } from "../ingestors/sec-events.js";
+import { collectFinra } from "../ingestors/finra-short-volume.js";
 import { defaultFeedDeps, type FeedDeps } from "../ingestors/shadow-http.js";
 import {
   ensureCheckedInUniverseSnapshot,
   resolveUniverseSnapshot,
+  SECTOR_ETFS,
 } from "../universe/snapshots.js";
 
 export type StageStatus = "OK" | "NOOP" | "STALE" | "DEGRADED" | "SKIPPED" | "FAILED";
@@ -41,7 +45,15 @@ export interface StageResult {
   details?: Record<string, unknown>;
 }
 
-export const SHADOW_STAGES = ["capture", "macro", "seal", "regime"] as const;
+export const SHADOW_STAGES = [
+  "capture",
+  "macro",
+  "sec",
+  "finra",
+  "seal",
+  "regime",
+  "candidates",
+] as const;
 export type ShadowStage = (typeof SHADOW_STAGES)[number];
 
 export const SHADOW_CONTRACT_VERSION = "shadow-v1";
@@ -291,7 +303,7 @@ function captureStage(
   db.prepare(
     `UPDATE shadow_pipeline_runs SET universe_snapshot_id = ? WHERE id = ?`,
   ).run(snapshot.id, run.id);
-  const tickers = [...snapshot.members.map((m) => m.ticker), "QQQ"];
+  const tickers = [...snapshot.members.map((m) => m.ticker), "QQQ", ...SECTOR_ETFS];
   captureRunBars(db, { ...run, universeSnapshotId: snapshot.id }, tickers);
   return {
     status: "OK",
@@ -402,9 +414,10 @@ export async function runShadowWorkflow(
   }
 
   const captureIndex = SHADOW_STAGES.indexOf("capture");
-  const macroIndex = SHADOW_STAGES.indexOf("macro");
   const sealIndex = SHADOW_STAGES.indexOf("seal");
   const regimeIndex = SHADOW_STAGES.indexOf("regime");
+  const candidatesIndex = SHADOW_STAGES.indexOf("candidates");
+  const deps = opts.feedDeps ?? defaultFeedDeps();
 
   const sealedAtStart = run.decisionAt !== null;
   let captureOk = sealedAtStart;
@@ -420,16 +433,44 @@ export async function runShadowWorkflow(
       if (result.status === "FAILED") {
         failed = true;
       }
+      // Reload so collectors see the universe snapshot id written by capture.
+      const refreshed = getRunContextByKey(db, run!.runKey);
+      if (refreshed !== null) {
+        run = refreshed;
+      }
     }
-    if (maxStageIndex >= macroIndex) {
+    const collectors: Array<{
+      stage: ShadowStage;
+      enabled: boolean;
+      run: () => Promise<StageResult>;
+    }> = [
+      {
+        stage: "macro",
+        enabled: shadowConfig.macro,
+        run: () => collectUsMacro(db, run!, deps),
+      },
+      {
+        stage: "sec",
+        enabled: shadowConfig.sec,
+        run: () => collectSecEvents(db, run!, deps),
+      },
+      {
+        stage: "finra",
+        enabled: shadowConfig.finra,
+        run: () => collectFinra(db, run!, deps),
+      },
+    ];
+    for (const collector of collectors) {
+      const stageIndex = SHADOW_STAGES.indexOf(collector.stage);
+      if (maxStageIndex < stageIndex) {
+        continue;
+      }
       if (!captureOk) {
-        recordSkippedStage(db, run.id, "macro", now, "CAPTURE_NOT_OK");
-      } else if (!shadowConfig.macro) {
-        recordSkippedStage(db, run.id, "macro", now, "DISABLED");
+        recordSkippedStage(db, run.id, collector.stage, now, "CAPTURE_NOT_OK");
+      } else if (!collector.enabled) {
+        recordSkippedStage(db, run.id, collector.stage, now, "DISABLED");
       } else {
-        const result = await executeStage(db, run.id, "macro", now, () =>
-          collectUsMacro(db, run!, opts.feedDeps ?? defaultFeedDeps()),
-        );
+        const result = await executeStage(db, run.id, collector.stage, now, collector.run);
         if (result.status === "FAILED") {
           failed = true;
         }
@@ -477,6 +518,32 @@ export async function runShadowWorkflow(
         });
         if (result.status === "FAILED") {
           failed = true;
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= candidatesIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "candidates", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.candidates) {
+      recordSkippedStage(db, run.id, "candidates", now, "DISABLED");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        if (latestRun.universeSnapshotId === null) {
+          recordSkippedStage(db, run.id, "candidates", now, "NO_UNIVERSE_SNAPSHOT");
+        } else {
+          const result = await executeStage(db, run.id, "candidates", now, () => {
+            const count = buildCandidates(db, latestRun);
+            return {
+              status: "OK" as StageStatus,
+              details: { candidates: count },
+            };
+          });
+          if (result.status === "FAILED") {
+            failed = true;
+          }
         }
       }
     }

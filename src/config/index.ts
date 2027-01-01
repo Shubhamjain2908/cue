@@ -69,6 +69,11 @@ export const shadowEnvSchema = z.object({
   CUE_SHADOW_ENABLED: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_MACRO: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_VOL_DIAGNOSTICS: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_SEC: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_SEC_FACTS: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_FINRA: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_CANDIDATES: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_SECTORS: z.enum(["0", "1"]).optional(),
 });
 
 export type ShadowEnv = z.infer<typeof shadowEnvSchema>;
@@ -77,6 +82,11 @@ export interface ShadowConfig {
   readonly enabled: boolean;
   readonly macro: boolean;
   readonly volDiagnostics: boolean;
+  readonly sec: boolean;
+  readonly secFacts: boolean;
+  readonly finra: boolean;
+  readonly candidates: boolean;
+  readonly sectors: boolean;
   readonly malformedKeys: readonly string[];
 }
 
@@ -100,7 +110,22 @@ export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowCon
   const enabled = readFlag("CUE_SHADOW_ENABLED");
   const macro = readFlag("CUE_SHADOW_MACRO");
   const volDiagnostics = readFlag("CUE_SHADOW_VOL_DIAGNOSTICS");
-  return { enabled, macro, volDiagnostics, malformedKeys };
+  const sec = readFlag("CUE_SHADOW_SEC");
+  const secFacts = readFlag("CUE_SHADOW_SEC_FACTS");
+  const finra = readFlag("CUE_SHADOW_FINRA");
+  const candidates = readFlag("CUE_SHADOW_CANDIDATES");
+  const sectors = readFlag("CUE_SHADOW_SECTORS");
+  return {
+    enabled,
+    macro,
+    volDiagnostics,
+    sec,
+    secFacts,
+    finra,
+    candidates,
+    sectors,
+    malformedKeys,
+  };
 }
 
 export type LlmProviderKey = z.infer<typeof providerKeySchema>;

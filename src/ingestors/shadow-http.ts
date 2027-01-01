@@ -24,6 +24,8 @@ export type ShadowHttpGet = (
 export interface FeedDeps {
   now: () => Date;
   get: ShadowHttpGet;
+  /** Optional delay between sequential collector requests (ms). Defaults to 250 in SEC. */
+  paceMs?: number;
 }
 
 const ALLOWED_HOSTS = new Set([
