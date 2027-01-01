@@ -413,7 +413,9 @@ backtestRolling.action(
 
 const shadowRun = program
   .command("shadow:run")
-  .description("Phase 2 shadow run (default off): capture, macro, seal, regime")
+  .description(
+    "Phase 2 shadow run (default off): capture, macro, sec, finra, seal, regime, candidates",
+  )
   .requiredOption("--mode <mode>", "rebalance | stop")
   .option("--resume <run-key>", "resume an unsealed or partially completed run")
   .option("--through <stage>", "stop after this stage (manual diagnostics only)");
@@ -427,6 +429,55 @@ shadowRun.action(
       resume: o.resume,
       through: o.through,
     });
+  }),
+);
+
+const shadowUniverseImport = program
+  .command("shadow:universe-import")
+  .description("Import a versioned shadow universe snapshot (strict JSON; observed knownAt)")
+  .requiredOption("--file <path>", "path to snapshot JSON");
+
+shadowUniverseImport.action(
+  wrap("shadow:universe-import", async () => {
+    const o = shadowUniverseImport.opts<{ file: string }>();
+    const raw = fs.readFileSync(o.file, "utf8");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new Error("shadow:universe-import: file is not valid JSON");
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("shadow:universe-import: snapshot must be a JSON object");
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, "knownAt")) {
+      throw new Error("shadow:universe-import: knownAt is set by the importer, not the file");
+    }
+    const input = parsed as {
+      universeKey: string;
+      effectiveFrom: string;
+      source: string;
+      members: Array<{ ticker: string; sector: string | null }>;
+    };
+    const config = getConfig();
+    const { openCueDb } = await import("./db/provider.js");
+    const { importUniverseSnapshot } = await import("./universe/snapshots.js");
+    const db = openCueDb(config.DB_PATH);
+    try {
+      const id = importUniverseSnapshot(db, {
+        universeKey: input.universeKey,
+        effectiveFrom: input.effectiveFrom,
+        knownAt: new Date().toISOString(),
+        source: input.source,
+        members: input.members as Array<{
+          ticker: string;
+          sector: "XLK" | "XLF" | "XLV" | "XLY" | "XLC" | "XLI" | "XLP" | "XLE" | "XLU" | "XLRE" | "XLB" | null;
+        }>,
+      });
+      cueLogger.info(`shadow:universe-import OK snapshot_id=${String(id)}`);
+    } finally {
+      db.close();
+    }
   }),
 );
 

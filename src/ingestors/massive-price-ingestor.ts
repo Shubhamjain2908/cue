@@ -10,7 +10,7 @@ import {
   weekdayUtcForNyCalendarDate,
 } from "../config/cue-timezone.js";
 import { createCueLogger, cueLogger } from "../cli/cue-logger.js";
-import { getConfig } from "../config/index.js";
+import { getConfig, getShadowConfig } from "../config/index.js";
 import { setPipelineState } from "../db/queries.js";
 import { openCueDb, type CueDatabase } from "../db/provider.js";
 import { parseOptionalYmdFromArgv } from "../cli/ymd-arg.js";
@@ -21,6 +21,7 @@ import {
   tryLoadUniverseMeta,
   universeMetaMatchesTickerCount,
 } from "../universe/load-universe.js";
+import { SECTOR_ETFS } from "../universe/snapshots.js";
 import {
   massiveGroupedResponseSchema,
   type MassiveGroupedBar,
@@ -208,6 +209,8 @@ async function backfillRecentGaps(input: {
   expectedMaskCount: number;
   lookback: number;
   logger: winston.Logger;
+  /** Optional ETF-only mask persisted separately after the legacy transaction. */
+  etfMask?: ReadonlySet<string>;
 }): Promise<void> {
   const { db, apiKey, primarySessionDate, now, tickerMask, expectedMaskCount, lookback, logger } = input;
 
@@ -241,6 +244,22 @@ async function backfillRecentGaps(input: {
         continue;
       }
       insertGroupedSessionRows({ db, sessionDate: date, tickerMask, expectedMaskCount, rows: results, logger });
+      if (input.etfMask !== undefined) {
+        try {
+          insertGroupedSessionRows({
+            db,
+            sessionDate: date,
+            tickerMask: input.etfMask,
+            expectedMaskCount: input.etfMask.size,
+            rows: results,
+            logger,
+            requireQuorum: false,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn(`ingest: shadow ETF backfill write failed for ${date}: ${msg}`);
+        }
+      }
       logger.info(`ingest: backfilled ${date}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -560,6 +579,27 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
       quorumTickers,
       requiredTickers,
     });
+    const shadowConfig = getShadowConfig();
+    const persistEtfs =
+      singleTicker === undefined && shadowConfig.enabled && shadowConfig.sectors;
+    const etfMask = new Set<string>(SECTOR_ETFS);
+    if (persistEtfs) {
+      // ETFs never enter legacy masks, quorum, required tickers or rankings.
+      try {
+        insertGroupedSessionRows({
+          db,
+          sessionDate: resolved.sessionDate,
+          tickerMask: etfMask,
+          expectedMaskCount: etfMask.size,
+          rows: resolved.results,
+          logger,
+          requireQuorum: false,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(`ingest: shadow ETF write failed: ${msg}`);
+      }
+    }
     emitShadowReceipt(resolved);
 
     // Auto-backfill any gaps within the last 5 weekdays (handles transition day,
@@ -574,6 +614,7 @@ async function run(argv: readonly string[] = process.argv): Promise<void> {
         expectedMaskCount,
         lookback: 5,
         logger,
+        etfMask: persistEtfs ? etfMask : undefined,
       });
 
       // After bars are committed, restamp open position entry fills from

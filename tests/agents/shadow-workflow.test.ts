@@ -72,6 +72,12 @@ beforeEach(() => {
   delete process.env.CUE_SHADOW_ENABLED;
   delete process.env.CUE_SHADOW_MACRO;
   delete process.env.CUE_SHADOW_VOL_DIAGNOSTICS;
+  delete process.env.CUE_SHADOW_SEC;
+  delete process.env.CUE_SHADOW_SEC_FACTS;
+  delete process.env.CUE_SHADOW_FINRA;
+  delete process.env.CUE_SHADOW_CANDIDATES;
+  delete process.env.CUE_SHADOW_SECTORS;
+  delete process.env.CUE_SEC_USER_AGENT;
   delete process.env.CUE_SHADOW_INVOCATION_ID;
 });
 
@@ -126,8 +132,11 @@ describe("runShadowWorkflow", () => {
     expect(stages.map((s) => [s.stage, s.status, s.reason])).toEqual([
       ["capture", "OK", null],
       ["macro", "SKIPPED", "DISABLED"],
+      ["sec", "SKIPPED", "DISABLED"],
+      ["finra", "SKIPPED", "DISABLED"],
       ["seal", "OK", null],
       ["regime", "OK", null],
+      ["candidates", "SKIPPED", "DISABLED"],
     ]);
     const regime = db
       .prepare(`SELECT state, score, breadth_coverage FROM shadow_regime_daily WHERE run_id = ?`)
@@ -208,7 +217,7 @@ describe("runShadowWorkflow", () => {
       runShadowWorkflow(db, {
         mode: "rebalance",
         invocationId: "inv-2",
-        through: "candidates",
+        through: "paper-mark",
         now: NOW,
       }),
     ).rejects.toThrow("invalid --through");
@@ -324,6 +333,96 @@ describe("runShadowWorkflow", () => {
     await expect(
       runShadowWorkflow(db, { mode: "stop", resumeKey: "inv-1", now: NOW }),
     ).rejects.toThrow("mode mismatch");
+    db.close();
+  });
+
+  it("gates sec, finra and candidates by their own flags", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_SEC = "1";
+    process.env.CUE_SHADOW_FINRA = "1";
+    process.env.CUE_SHADOW_CANDIDATES = "1";
+    delete process.env.CUE_SEC_USER_AGENT;
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    const deps: FeedDeps = {
+      now: NOW,
+      get: vi.fn(async () => ({ status: 404, body: "", headers: {} })),
+    };
+    const code = await runShadowWorkflow(db, {
+      mode: "rebalance",
+      invocationId: "inv-1",
+      now: NOW,
+      feedDeps: deps,
+    });
+    expect(code).toBe(0);
+    const run = getRunContextByKey(db, "inv-1")!;
+    const stages = stageRows(db, run.id);
+    expect(stages.find((s) => s.stage === "sec")).toMatchObject({
+      status: "SKIPPED",
+      reason: "SEC_USER_AGENT_INVALID",
+    });
+    expect(stages.find((s) => s.stage === "finra")?.status).toBe("OK");
+    expect(stages.find((s) => s.stage === "candidates")?.status).toBe("OK");
+    const candidates = db
+      .prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ?`)
+      .get(run.id) as { c: number };
+    expect(candidates.c).toBe(303);
+    const allAbstain = db
+      .prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ? AND status = 'ABSTAIN' AND reason = 'NO_SECTOR'`)
+      .get(run.id) as { c: number };
+    expect(allAbstain.c).toBe(303);
+    db.close();
+  });
+
+  it("--through seal records pre-seal producers but skips post-seal stages", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_CANDIDATES = "1";
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    const code = await runShadowWorkflow(db, {
+      mode: "rebalance",
+      invocationId: "inv-1",
+      through: "seal",
+      now: NOW,
+    });
+    expect(code).toBe(0);
+    const run = getRunContextByKey(db, "inv-1")!;
+    expect(stageRows(db, run.id).map((s) => s.stage)).toEqual([
+      "capture",
+      "macro",
+      "sec",
+      "finra",
+      "seal",
+    ]);
+    expect(run.entryEligible).toBe(true);
+    expect(
+      (db.prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ?`).get(run.id) as { c: number }).c,
+    ).toBe(0);
+    db.close();
+  });
+
+  it("reuses the candidate set on resume without duplicating rows", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_CANDIDATES = "1";
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    await runShadowWorkflow(db, { mode: "rebalance", invocationId: "inv-1", now: NOW });
+    const run = getRunContextByKey(db, "inv-1")!;
+    const before = (
+      db.prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ?`).get(run.id) as { c: number }
+    ).c;
+    expect(before).toBe(303);
+    await runShadowWorkflow(db, { mode: "rebalance", resumeKey: "inv-1", now: NOW });
+    const after = (
+      db.prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ?`).get(run.id) as { c: number }
+    ).c;
+    expect(after).toBe(before);
+    const retried = stageRows(db, run.id).filter((s) => s.stage === "candidates");
+    expect(retried).toHaveLength(2);
+    expect(retried.every((s) => s.status === "OK")).toBe(true);
     db.close();
   });
 

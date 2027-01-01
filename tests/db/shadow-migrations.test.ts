@@ -12,7 +12,7 @@ function openDb(): InstanceType<typeof Database> {
   return db;
 }
 
-const SHADOW_TABLES = [
+const SHADOW_FOUNDATION_TABLES = [
   "shadow_universe_snapshots",
   "shadow_universe_membership",
   "shadow_pipeline_runs",
@@ -23,73 +23,106 @@ const SHADOW_TABLES = [
   "shadow_regime_daily",
 ];
 
-describe("shadow migration 020", () => {
+const SHADOW_REGULATORY_TABLES = [
+  "shadow_feed_receipts",
+  "shadow_candidates",
+  "shadow_candidate_evidence",
+];
+
+describe("shadow migrations 020 and 022", () => {
   it("creates all tables from fresh and is a no-op on second run", () => {
     const db = openDb();
     const first = initSchema(db);
-    expect(first.applied).toContain("020_shadow_foundation");
+    expect(first.applied).toEqual(
+      expect.arrayContaining(["020_shadow_foundation", "022_shadow_regulatory_candidates"]),
+    );
     const tables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
       .all() as Array<{ name: string }>;
-    for (const table of SHADOW_TABLES) {
+    for (const table of [...SHADOW_FOUNDATION_TABLES, ...SHADOW_REGULATORY_TABLES]) {
       expect(tables.map((t) => t.name)).toContain(table);
     }
     const migrationsBefore = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
     const second = initSchema(db);
     expect(second.applied).toEqual([]);
     expect(second.skipped).toContain("020_shadow_foundation");
+    expect(second.skipped).toContain("022_shadow_regulatory_candidates");
     const migrationsAfter = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
     expect(migrationsAfter.c).toBe(migrationsBefore.c);
     db.close();
   });
 
-  it("upgrades a 019 database, preserves historical rows, and passes foreign_key_check", () => {
+  it("upgrades a 020 database, preserves rows, and passes foreign_key_check", () => {
     const db = openDb();
     initSchema(db);
     db.exec(`
-      DROP TABLE shadow_regime_daily;
-      DROP TABLE shadow_run_bars;
-      DROP TABLE shadow_run_evidence;
-      DROP TABLE shadow_evidence;
-      DROP TABLE shadow_stage_attempts;
-      DROP TABLE shadow_pipeline_runs;
-      DROP TABLE shadow_universe_membership;
-      DROP TABLE shadow_universe_snapshots;
-      DELETE FROM _migrations WHERE id = '020_shadow_foundation';
+      DROP TABLE shadow_candidate_evidence;
+      DROP TABLE shadow_candidates;
+      DROP TABLE shadow_feed_receipts;
+      DELETE FROM _migrations WHERE id = '022_shadow_regulatory_candidates';
     `);
     db.prepare(`INSERT INTO pipeline_state (key, value) VALUES ('legacy_key', 'legacy_value')`).run();
     db.prepare(
-      `INSERT INTO daily_prices (ticker, date, open, high, low, close, volume)
-       VALUES ('QQQ', '2026-06-18', 100, 101, 99, 100.5, 1000)`,
+      `INSERT INTO shadow_universe_snapshots (universe_key, effective_from, known_at, source, fingerprint)
+       VALUES ('nasdaq100', '2026-05-20', '2026-05-20T00:00:00.000Z', 'seed', 'fp-1')`,
     ).run();
+    const snapshotId = Number(
+      (db.prepare(`SELECT id FROM shadow_universe_snapshots LIMIT 1`).get() as { id: number }).id,
+    );
+    db.prepare(
+      `INSERT INTO shadow_pipeline_runs
+         (run_key, mode, session_date, started_at, decision_at, universe_snapshot_id, git_sha, contract_version, entry_eligible, input_hash, notes_json)
+       VALUES ('run-1', 'rebalance', '2026-06-18', '2026-06-18T20:00:00.000Z', NULL, ?, 'sha', 'shadow-v1', 0, NULL, '{}')`,
+    ).run(snapshotId);
 
     const upgraded = initSchema(db);
-    expect(upgraded.applied).toEqual(["020_shadow_foundation"]);
-    expect(upgraded.skipped).toContain("019_position_fill_state");
-    expect((db.prepare(`SELECT value FROM pipeline_state WHERE key = 'legacy_key'`).get() as { value: string }).value).toBe(
-      "legacy_value",
-    );
+    expect(upgraded.applied).toEqual(["022_shadow_regulatory_candidates"]);
+    expect(upgraded.skipped).toContain("020_shadow_foundation");
     expect(
-      (db.prepare(`SELECT close FROM daily_prices WHERE ticker = 'QQQ' AND date = '2026-06-18'`).get() as { close: number })
-        .close,
-    ).toBe(100.5);
-    const fk = db.prepare(`PRAGMA foreign_key_check`).all();
-    expect(fk).toEqual([]);
+      (db.prepare(`SELECT value FROM pipeline_state WHERE key = 'legacy_key'`).get() as { value: string }).value,
+    ).toBe("legacy_value");
+    expect(
+      (db.prepare(`SELECT run_key FROM shadow_pipeline_runs WHERE id = 1`).get() as { run_key: string }).run_key,
+    ).toBe("run-1");
+    expect(db.prepare(`PRAGMA foreign_key_check`).all()).toEqual([]);
     const indexes = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`)
       .all() as Array<{ name: string }>;
     expect(indexes.map((i) => i.name)).toEqual(
-      expect.arrayContaining(["shadow_runs_session", "shadow_evidence_asof"]),
+      expect.arrayContaining([
+        "shadow_runs_session",
+        "shadow_evidence_asof",
+        "shadow_feed_lookup",
+        "shadow_candidates_stage",
+      ]),
     );
     db.close();
   });
 
-  it("keeps the migration self-contained in a transaction with no ledger insert", () => {
-    const file = "020_shadow_foundation.sql";
+  it("keeps each migration self-contained in a transaction with no ledger insert", () => {
     const dir = path.resolve("src/db/migrations");
-    const sql = fs.readFileSync(path.join(dir, file), "utf8");
-    expect(sql).toMatch(/^BEGIN;$/m);
-    expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
-    expect(sql).not.toMatch(/INSERT\s+INTO\s+_migrations/i);
+    for (const file of ["020_shadow_foundation.sql", "022_shadow_regulatory_candidates.sql"]) {
+      const sql = fs.readFileSync(path.join(dir, file), "utf8");
+      expect(sql).toMatch(/^BEGIN;$/m);
+      expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
+      expect(sql).not.toMatch(/INSERT\s+INTO\s+_migrations/i);
+    }
+  });
+
+  it("rejects ELIGIBLE candidates without required levels", () => {
+    const db = openDb();
+    initSchema(db);
+    db.prepare(
+      `INSERT INTO shadow_pipeline_runs
+         (run_key, mode, session_date, started_at, decision_at, universe_snapshot_id, git_sha, contract_version, entry_eligible, input_hash, notes_json)
+       VALUES ('run-1', 'rebalance', '2026-06-18', '2026-06-18T20:00:00.000Z', NULL, NULL, 'sha', 'shadow-v1', 0, NULL, '{}')`,
+    ).run();
+    const insert = db.prepare(
+      `INSERT INTO shadow_candidates
+         (run_id, policy_version, ticker, sleeve, status, sector, score, rank, entry_ref, stop_ref, target_ref, reason, features_json)
+       VALUES (1, 'candidate-v1', 'AAPL', 'MOMENTUM_MF', 'ELIGIBLE', NULL, 0.9, 1, NULL, NULL, NULL, 'X', '{}')`,
+    );
+    expect(() => insert.run()).toThrow();
+    db.close();
   });
 });
