@@ -214,6 +214,22 @@ Defined in **`src/config/cue-timezone.ts`** and used from ingest date helpers, `
 
 ---
 
+## Shadow stack (Phase 2)
+
+The shadow stack is **research only** and **default off**. It never changes legacy
+signals, fills, alerts, schedule, or the locked backtest.
+
+- Run manually: `pnpm run cue -- shadow:run --mode rebalance` (or `--mode stop`), with optional `--through <stage>` and `--resume <run-key>`.
+- Import a universe snapshot: `pnpm run cue -- shadow:universe-import --file <snapshot.json>`.
+- Stages: `capture → macro → sec → finra → seal → paper-mark → regime → candidates → paper-allocate → theses → review → outcomes → publish`.
+- Toggles accept only literal `"0"` / `"1"`: `CUE_SHADOW_ENABLED`, `CUE_SHADOW_MACRO`, `CUE_SHADOW_VOL_DIAGNOSTICS`, `CUE_SHADOW_SEC`, `CUE_SHADOW_SEC_FACTS`, `CUE_SHADOW_FINRA`, `CUE_SHADOW_CANDIDATES`, `CUE_SHADOW_SECTORS`, `CUE_SHADOW_PAPER`, `CUE_SHADOW_LLM`, `CUE_SHADOW_PUBLIC_DASHBOARD`, `CUE_SHADOW_TELEGRAM_DIGEST`.
+- Separate digest destination: `CUE_SHADOW_TELEGRAM_CHAT_ID` (never defaults to the legacy chat).
+- Migration head: `025_shadow_review`.
+
+Operations, backup/rollback, and the promotion checklist (all gates currently **NOT MET**) are in **`docs/shadow-operations.md`**.
+
+---
+
 ## Repo layout (high level)
 
 ```
