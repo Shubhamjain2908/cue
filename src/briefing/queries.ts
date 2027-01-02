@@ -1,7 +1,12 @@
-import { getConfig } from "../config/index.js";
+import { getConfig, getShadowConfig } from "../config/index.js";
 import { openCueDbReadonly, type CueDatabase } from "../db/provider.js";
 import { addCalendarDays } from "../shared/date-utils.js";
 import { loadQqqTradingDates } from "../shared/market-data-utils.js";
+import {
+  extractShadowBriefing,
+  shadowReviewTablesExist,
+  type ShadowBriefingPayload,
+} from "./shadow-briefing.js";
 
 export type RegimeLabel = "BULLISH" | "BEARISH";
 
@@ -605,6 +610,8 @@ export interface DashboardPayload {
   live_performance_summary_all: LivePerformanceSummary;
   live_performance_by_confidence: LivePerformanceByConfidenceRow[];
   live_performance_by_exit_reason: LivePerformanceByExitReasonRow[];
+  /** Optional shadow research view; present only when CUE_SHADOW_PUBLIC_DASHBOARD is on. */
+  shadow?: ShadowBriefingPayload | null;
 }
 
 interface RegimeRow {
@@ -615,7 +622,7 @@ interface RegimeRow {
  * Read-only snapshot of SQLite for dashboard embedding.
  * Column names follow UI contracts; `cagr` / `max_drawdown` / `expectancy` are **decimals** (e.g. 0.2139 = 21.39%).
  */
-export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload {
+export function extractDashboardPayloadFromDb(db: CueDatabase, asOf?: string): DashboardPayload {
     const open_positions = db
       .prepare(
         `
@@ -760,7 +767,7 @@ export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload
       )
       .all() as { sector: string; count: number }[];
 
-    return {
+    const payload: DashboardPayload = {
       generated_at: new Date().toISOString(),
       regime_active: (regimeRow?.regime_active ?? 0) === 1,
       open_positions,
@@ -772,6 +779,14 @@ export function extractDashboardPayloadFromDb(db: CueDatabase): DashboardPayload
       live_performance_by_confidence: getLivePerformanceByConfidence(db),
       live_performance_by_exit_reason: getLivePerformanceByExitReason(db),
     };
+    if (getShadowConfig().publicDashboard && shadowReviewTablesExist(db)) {
+      try {
+        payload.shadow = extractShadowBriefing(db, asOf ?? new Date().toISOString());
+      } catch {
+        // Isolate optional shadow view failures from the legacy snapshot.
+      }
+    }
+    return payload;
 }
 
 export function extractDashboardPayload(): DashboardPayload {

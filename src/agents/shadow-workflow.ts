@@ -8,7 +8,15 @@ import { execSync } from "node:child_process";
 import { z } from "zod";
 
 import { computeRegime, persistRegime } from "../analysers/regime.js";
+import { scoreShadowOutcomes } from "../analysers/signal-outcomes.js";
 import { buildCandidates } from "../strategies/candidates.js";
+import { generateShadowTheses } from "../llm/shadow-thesis.js";
+import { reviewShadowPortfolio } from "./portfolio-review.js";
+import {
+  createShadowTelegramSender,
+  sendShadowDigest,
+  type ShadowDigestSender,
+} from "../briefing/telegram-dispatcher.js";
 import {
   allocateShadowBook,
   DEFAULT_SHADOW_BOOK_KEY,
@@ -60,6 +68,10 @@ export const SHADOW_STAGES = [
   "regime",
   "candidates",
   "paper-allocate",
+  "theses",
+  "review",
+  "outcomes",
+  "publish",
 ] as const;
 export type ShadowStage = (typeof SHADOW_STAGES)[number];
 
@@ -329,6 +341,8 @@ export interface RunShadowWorkflowOptions {
   through?: string;
   now: () => Date;
   feedDeps?: FeedDeps;
+  /** Test seam for the shadow digest transport. */
+  shadowDigestSender?: ShadowDigestSender;
 }
 
 /**
@@ -426,6 +440,10 @@ export async function runShadowWorkflow(
   const regimeIndex = SHADOW_STAGES.indexOf("regime");
   const candidatesIndex = SHADOW_STAGES.indexOf("candidates");
   const paperAllocateIndex = SHADOW_STAGES.indexOf("paper-allocate");
+  const thesesIndex = SHADOW_STAGES.indexOf("theses");
+  const reviewIndex = SHADOW_STAGES.indexOf("review");
+  const outcomesIndex = SHADOW_STAGES.indexOf("outcomes");
+  const publishIndex = SHADOW_STAGES.indexOf("publish");
   const deps = opts.feedDeps ?? defaultFeedDeps();
 
   const sealedAtStart = run.decisionAt !== null;
@@ -593,6 +611,111 @@ export async function runShadowWorkflow(
         const result = await executeStage(db, run.id, "paper-allocate", now, () =>
           allocateShadowBook(db, latestRun, DEFAULT_SHADOW_BOOK_KEY),
         );
+        if (result.status === "FAILED") {
+          failed = true;
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= thesesIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "theses", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.llm) {
+      recordSkippedStage(db, run.id, "theses", now, "DISABLED");
+    } else if (!candidatesOk) {
+      recordSkippedStage(db, run.id, "theses", now, "CANDIDATES_NOT_OK");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "theses", now, () =>
+          generateShadowTheses(db, latestRun),
+        );
+        if (result.status === "FAILED") {
+          failed = true;
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= reviewIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "review", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.paper) {
+      recordSkippedStage(db, run.id, "review", now, "DISABLED");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "review", now, () =>
+          reviewShadowPortfolio(db, latestRun, DEFAULT_SHADOW_BOOK_KEY),
+        );
+        if (result.status === "FAILED") {
+          failed = true;
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= outcomesIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "outcomes", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.paper) {
+      recordSkippedStage(db, run.id, "outcomes", now, "DISABLED");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "outcomes", now, () =>
+          scoreShadowOutcomes(db, latestRun, DEFAULT_SHADOW_BOOK_KEY),
+        );
+        if (result.status === "FAILED") {
+          failed = true;
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= publishIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "publish", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.publicDashboard && !shadowConfig.telegramDigest) {
+      recordSkippedStage(db, run.id, "publish", now, "DISABLED");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "publish", now, async () => {
+          let dashboardOk: boolean | null = null;
+          let digestOk: boolean | null = null;
+          let digestReason: string | null = null;
+          if (shadowConfig.publicDashboard) {
+            try {
+              const { runBriefDashboardCli } = await import("../briefing/dashboard.js");
+              runBriefDashboardCli();
+              dashboardOk = true;
+            } catch {
+              dashboardOk = false;
+            }
+          }
+          if (shadowConfig.telegramDigest) {
+            if (shadowConfig.telegramChatId === null) {
+              digestOk = false;
+              digestReason = "MISSING_CHAT_ID";
+            } else {
+              try {
+                const sender = opts.shadowDigestSender ?? createShadowTelegramSender();
+                await sendShadowDigest(db, latestRun.id, sender, { now });
+                digestOk = true;
+              } catch {
+                digestOk = false;
+              }
+            }
+          }
+          const anyFailure = dashboardOk === false || digestOk === false;
+          return {
+            status: anyFailure ? ("DEGRADED" as StageStatus) : ("OK" as StageStatus),
+            reason: digestReason ?? (anyFailure ? "PUBLISH_PARTIAL_FAILURE" : undefined),
+            details: { dashboardOk, digestOk, digestReason },
+          };
+        });
         if (result.status === "FAILED") {
           failed = true;
         }
