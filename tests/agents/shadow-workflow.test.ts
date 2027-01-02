@@ -77,6 +77,8 @@ beforeEach(() => {
   delete process.env.CUE_SHADOW_FINRA;
   delete process.env.CUE_SHADOW_CANDIDATES;
   delete process.env.CUE_SHADOW_SECTORS;
+  delete process.env.CUE_SHADOW_PAPER;
+  delete process.env.CUE_SHADOW_INITIAL_CASH_USD;
   delete process.env.CUE_SEC_USER_AGENT;
   delete process.env.CUE_SHADOW_INVOCATION_ID;
 });
@@ -135,8 +137,10 @@ describe("runShadowWorkflow", () => {
       ["sec", "SKIPPED", "DISABLED"],
       ["finra", "SKIPPED", "DISABLED"],
       ["seal", "OK", null],
+      ["paper-mark", "SKIPPED", "DISABLED"],
       ["regime", "OK", null],
       ["candidates", "SKIPPED", "DISABLED"],
+      ["paper-allocate", "SKIPPED", "DISABLED"],
     ]);
     const regime = db
       .prepare(`SELECT state, score, breadth_coverage FROM shadow_regime_daily WHERE run_id = ?`)
@@ -217,7 +221,7 @@ describe("runShadowWorkflow", () => {
       runShadowWorkflow(db, {
         mode: "rebalance",
         invocationId: "inv-2",
-        through: "paper-mark",
+        through: "theses",
         now: NOW,
       }),
     ).rejects.toThrow("invalid --through");
@@ -400,6 +404,34 @@ describe("runShadowWorkflow", () => {
     expect(
       (db.prepare(`SELECT COUNT(*) AS c FROM shadow_candidates WHERE run_id = ?`).get(run.id) as { c: number }).c,
     ).toBe(0);
+    db.close();
+  });
+
+  it("runs paper-mark and paper-allocate when CUE_SHADOW_PAPER is on", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_CANDIDATES = "1";
+    process.env.CUE_SHADOW_PAPER = "1";
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    const code = await runShadowWorkflow(db, {
+      mode: "rebalance",
+      invocationId: "inv-1",
+      now: NOW,
+    });
+    expect(code).toBe(0);
+    const run = getRunContextByKey(db, "inv-1")!;
+    const stages = stageRows(db, run.id);
+    expect(stages.find((s) => s.stage === "paper-mark")?.status).toBe("OK");
+    expect(stages.find((s) => s.stage === "paper-allocate")?.status).toBe("OK");
+    const book = db
+      .prepare(`SELECT book_key, initial_cash_cents FROM shadow_books WHERE book_key = 'shadow-us-v1'`)
+      .get() as { book_key: string; initial_cash_cents: number };
+    expect(book.initial_cash_cents).toBe(2_500_000);
+    const marks = db
+      .prepare(`SELECT status, cash_cents, equity_cents, heat FROM shadow_book_marks`)
+      .all() as Array<{ status: string; cash_cents: number; equity_cents: number; heat: number }>;
+    expect(marks).toEqual([{ status: "OK", cash_cents: 2_500_000, equity_cents: 2_500_000, heat: 0 }]);
     db.close();
   });
 

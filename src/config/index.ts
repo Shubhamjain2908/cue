@@ -74,6 +74,8 @@ export const shadowEnvSchema = z.object({
   CUE_SHADOW_FINRA: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_CANDIDATES: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_SECTORS: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_PAPER: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_INITIAL_CASH_USD: z.string().optional(),
 });
 
 export type ShadowEnv = z.infer<typeof shadowEnvSchema>;
@@ -87,6 +89,8 @@ export interface ShadowConfig {
   readonly finra: boolean;
   readonly candidates: boolean;
   readonly sectors: boolean;
+  readonly paper: boolean;
+  readonly initialCashUsd: number;
   readonly malformedKeys: readonly string[];
 }
 
@@ -115,6 +119,23 @@ export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowCon
   const finra = readFlag("CUE_SHADOW_FINRA");
   const candidates = readFlag("CUE_SHADOW_CANDIDATES");
   const sectors = readFlag("CUE_SHADOW_SECTORS");
+  const paper = readFlag("CUE_SHADOW_PAPER");
+  let initialCashUsd = 25_000;
+  const rawCash = env.CUE_SHADOW_INITIAL_CASH_USD;
+  if (rawCash !== undefined && rawCash !== "") {
+    const parsed = Number(rawCash);
+    const cents = Math.round(parsed * 100);
+    if (
+      Number.isFinite(parsed) &&
+      cents > 0 &&
+      cents <= 10_000_000_000 &&
+      Math.abs(parsed * 100 - cents) < 1e-6
+    ) {
+      initialCashUsd = cents / 100;
+    } else {
+      malformedKeys.push("CUE_SHADOW_INITIAL_CASH_USD");
+    }
+  }
   return {
     enabled,
     macro,
@@ -124,6 +145,8 @@ export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowCon
     finra,
     candidates,
     sectors,
+    paper,
+    initialCashUsd,
     malformedKeys,
   };
 }

@@ -9,6 +9,11 @@ import { z } from "zod";
 
 import { computeRegime, persistRegime } from "../analysers/regime.js";
 import { buildCandidates } from "../strategies/candidates.js";
+import {
+  allocateShadowBook,
+  DEFAULT_SHADOW_BOOK_KEY,
+  settleAndMarkShadowBook,
+} from "../strategies/paper-lifecycle.js";
 import { cueLogger } from "../cli/cue-logger.js";
 import { formatEtYmd } from "../config/cue-timezone.js";
 import { getConfig, getShadowConfig } from "../config/index.js";
@@ -51,8 +56,10 @@ export const SHADOW_STAGES = [
   "sec",
   "finra",
   "seal",
+  "paper-mark",
   "regime",
   "candidates",
+  "paper-allocate",
 ] as const;
 export type ShadowStage = (typeof SHADOW_STAGES)[number];
 
@@ -415,8 +422,10 @@ export async function runShadowWorkflow(
 
   const captureIndex = SHADOW_STAGES.indexOf("capture");
   const sealIndex = SHADOW_STAGES.indexOf("seal");
+  const paperMarkIndex = SHADOW_STAGES.indexOf("paper-mark");
   const regimeIndex = SHADOW_STAGES.indexOf("regime");
   const candidatesIndex = SHADOW_STAGES.indexOf("candidates");
+  const paperAllocateIndex = SHADOW_STAGES.indexOf("paper-allocate");
   const deps = opts.feedDeps ?? defaultFeedDeps();
 
   const sealedAtStart = run.decisionAt !== null;
@@ -497,6 +506,25 @@ export async function runShadowWorkflow(
     }
   }
 
+  if (maxStageIndex >= paperMarkIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "paper-mark", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.paper) {
+      recordSkippedStage(db, run.id, "paper-mark", now, "DISABLED");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "paper-mark", now, () =>
+          settleAndMarkShadowBook(db, latestRun, DEFAULT_SHADOW_BOOK_KEY),
+        );
+        if (result.status === "FAILED") {
+          failed = true;
+        }
+      }
+    }
+  }
+
+  let candidatesOk = false;
   if (maxStageIndex >= regimeIndex) {
     if (!sealOk) {
       recordSkippedStage(db, run.id, "regime", now, "SEAL_NOT_OK");
@@ -541,9 +569,32 @@ export async function runShadowWorkflow(
               details: { candidates: count },
             };
           });
+          if (result.status === "OK") {
+            candidatesOk = true;
+          }
           if (result.status === "FAILED") {
             failed = true;
           }
+        }
+      }
+    }
+  }
+
+  if (maxStageIndex >= paperAllocateIndex) {
+    if (!sealOk) {
+      recordSkippedStage(db, run.id, "paper-allocate", now, "SEAL_NOT_OK");
+    } else if (!shadowConfig.paper) {
+      recordSkippedStage(db, run.id, "paper-allocate", now, "DISABLED");
+    } else if (!candidatesOk) {
+      recordSkippedStage(db, run.id, "paper-allocate", now, "CANDIDATES_NOT_OK");
+    } else {
+      const latestRun = getRunContextByKey(db, run.runKey);
+      if (latestRun !== null) {
+        const result = await executeStage(db, run.id, "paper-allocate", now, () =>
+          allocateShadowBook(db, latestRun, DEFAULT_SHADOW_BOOK_KEY),
+        );
+        if (result.status === "FAILED") {
+          failed = true;
         }
       }
     }

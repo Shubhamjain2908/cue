@@ -29,17 +29,34 @@ const SHADOW_REGULATORY_TABLES = [
   "shadow_candidate_evidence",
 ];
 
-describe("shadow migrations 020 and 022", () => {
+const SHADOW_PAPER_TABLES = [
+  "shadow_books",
+  "shadow_risk_decisions",
+  "shadow_orders",
+  "shadow_lots",
+  "shadow_fills",
+  "shadow_book_marks",
+];
+
+describe("shadow migrations 020, 022 and 024", () => {
   it("creates all tables from fresh and is a no-op on second run", () => {
     const db = openDb();
     const first = initSchema(db);
     expect(first.applied).toEqual(
-      expect.arrayContaining(["020_shadow_foundation", "022_shadow_regulatory_candidates"]),
+      expect.arrayContaining([
+        "020_shadow_foundation",
+        "022_shadow_regulatory_candidates",
+        "024_shadow_paper_risk",
+      ]),
     );
     const tables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
       .all() as Array<{ name: string }>;
-    for (const table of [...SHADOW_FOUNDATION_TABLES, ...SHADOW_REGULATORY_TABLES]) {
+    for (const table of [
+      ...SHADOW_FOUNDATION_TABLES,
+      ...SHADOW_REGULATORY_TABLES,
+      ...SHADOW_PAPER_TABLES,
+    ]) {
       expect(tables.map((t) => t.name)).toContain(table);
     }
     const migrationsBefore = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
@@ -47,6 +64,7 @@ describe("shadow migrations 020 and 022", () => {
     expect(second.applied).toEqual([]);
     expect(second.skipped).toContain("020_shadow_foundation");
     expect(second.skipped).toContain("022_shadow_regulatory_candidates");
+    expect(second.skipped).toContain("024_shadow_paper_risk");
     const migrationsAfter = db.prepare(`SELECT COUNT(*) AS c FROM _migrations`).get() as { c: number };
     expect(migrationsAfter.c).toBe(migrationsBefore.c);
     db.close();
@@ -56,10 +74,16 @@ describe("shadow migrations 020 and 022", () => {
     const db = openDb();
     initSchema(db);
     db.exec(`
+      DROP TABLE shadow_book_marks;
+      DROP TABLE shadow_fills;
+      DROP TABLE shadow_lots;
+      DROP TABLE shadow_orders;
+      DROP TABLE shadow_risk_decisions;
+      DROP TABLE shadow_books;
       DROP TABLE shadow_candidate_evidence;
       DROP TABLE shadow_candidates;
       DROP TABLE shadow_feed_receipts;
-      DELETE FROM _migrations WHERE id = '022_shadow_regulatory_candidates';
+      DELETE FROM _migrations WHERE id IN ('022_shadow_regulatory_candidates', '024_shadow_paper_risk');
     `);
     db.prepare(`INSERT INTO pipeline_state (key, value) VALUES ('legacy_key', 'legacy_value')`).run();
     db.prepare(
@@ -76,7 +100,10 @@ describe("shadow migrations 020 and 022", () => {
     ).run(snapshotId);
 
     const upgraded = initSchema(db);
-    expect(upgraded.applied).toEqual(["022_shadow_regulatory_candidates"]);
+    expect(upgraded.applied).toEqual([
+      "022_shadow_regulatory_candidates",
+      "024_shadow_paper_risk",
+    ]);
     expect(upgraded.skipped).toContain("020_shadow_foundation");
     expect(
       (db.prepare(`SELECT value FROM pipeline_state WHERE key = 'legacy_key'`).get() as { value: string }).value,
@@ -94,6 +121,9 @@ describe("shadow migrations 020 and 022", () => {
         "shadow_evidence_asof",
         "shadow_feed_lookup",
         "shadow_candidates_stage",
+        "shadow_pending_ticker",
+        "shadow_order_event",
+        "shadow_open_ticker",
       ]),
     );
     db.close();
@@ -101,7 +131,11 @@ describe("shadow migrations 020 and 022", () => {
 
   it("keeps each migration self-contained in a transaction with no ledger insert", () => {
     const dir = path.resolve("src/db/migrations");
-    for (const file of ["020_shadow_foundation.sql", "022_shadow_regulatory_candidates.sql"]) {
+    for (const file of [
+      "020_shadow_foundation.sql",
+      "022_shadow_regulatory_candidates.sql",
+      "024_shadow_paper_risk.sql",
+    ]) {
       const sql = fs.readFileSync(path.join(dir, file), "utf8");
       expect(sql).toMatch(/^BEGIN;$/m);
       expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
