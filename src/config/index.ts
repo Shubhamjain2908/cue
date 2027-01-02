@@ -76,6 +76,10 @@ export const shadowEnvSchema = z.object({
   CUE_SHADOW_SECTORS: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_PAPER: z.enum(["0", "1"]).optional(),
   CUE_SHADOW_INITIAL_CASH_USD: z.string().optional(),
+  CUE_SHADOW_LLM: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_PUBLIC_DASHBOARD: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_TELEGRAM_DIGEST: z.enum(["0", "1"]).optional(),
+  CUE_SHADOW_TELEGRAM_CHAT_ID: z.string().optional(),
 });
 
 export type ShadowEnv = z.infer<typeof shadowEnvSchema>;
@@ -91,6 +95,10 @@ export interface ShadowConfig {
   readonly sectors: boolean;
   readonly paper: boolean;
   readonly initialCashUsd: number;
+  readonly llm: boolean;
+  readonly publicDashboard: boolean;
+  readonly telegramDigest: boolean;
+  readonly telegramChatId: string | null;
   readonly malformedKeys: readonly string[];
 }
 
@@ -120,6 +128,11 @@ export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowCon
   const candidates = readFlag("CUE_SHADOW_CANDIDATES");
   const sectors = readFlag("CUE_SHADOW_SECTORS");
   const paper = readFlag("CUE_SHADOW_PAPER");
+  const llm = readFlag("CUE_SHADOW_LLM");
+  const publicDashboard = readFlag("CUE_SHADOW_PUBLIC_DASHBOARD");
+  const telegramDigest = readFlag("CUE_SHADOW_TELEGRAM_DIGEST");
+  const rawChatId = env.CUE_SHADOW_TELEGRAM_CHAT_ID?.trim() ?? "";
+  const telegramChatId = rawChatId.length > 0 ? rawChatId : null;
   let initialCashUsd = 25_000;
   const rawCash = env.CUE_SHADOW_INITIAL_CASH_USD;
   if (rawCash !== undefined && rawCash !== "") {
@@ -147,6 +160,10 @@ export function getShadowConfig(env: NodeJS.ProcessEnv = process.env): ShadowCon
     sectors,
     paper,
     initialCashUsd,
+    llm,
+    publicDashboard,
+    telegramDigest,
+    telegramChatId,
     malformedKeys,
   };
 }

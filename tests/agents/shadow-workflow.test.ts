@@ -8,6 +8,12 @@ import { initSchema } from "../../src/db/schema.js";
 import type { FeedDeps } from "../../src/ingestors/shadow-http.js";
 import { addCalendarDays } from "../../src/shared/date-utils.js";
 
+vi.mock("../../src/briefing/dashboard.js", () => ({
+  runBriefDashboardCli: vi.fn(() => {
+    throw new Error("dashboard refresh failed");
+  }),
+}));
+
 const savedEnv = { ...process.env };
 
 type SqliteConnection = InstanceType<typeof Database>;
@@ -79,6 +85,10 @@ beforeEach(() => {
   delete process.env.CUE_SHADOW_SECTORS;
   delete process.env.CUE_SHADOW_PAPER;
   delete process.env.CUE_SHADOW_INITIAL_CASH_USD;
+  delete process.env.CUE_SHADOW_LLM;
+  delete process.env.CUE_SHADOW_PUBLIC_DASHBOARD;
+  delete process.env.CUE_SHADOW_TELEGRAM_DIGEST;
+  delete process.env.CUE_SHADOW_TELEGRAM_CHAT_ID;
   delete process.env.CUE_SEC_USER_AGENT;
   delete process.env.CUE_SHADOW_INVOCATION_ID;
 });
@@ -141,6 +151,10 @@ describe("runShadowWorkflow", () => {
       ["regime", "OK", null],
       ["candidates", "SKIPPED", "DISABLED"],
       ["paper-allocate", "SKIPPED", "DISABLED"],
+      ["theses", "SKIPPED", "DISABLED"],
+      ["review", "SKIPPED", "DISABLED"],
+      ["outcomes", "SKIPPED", "DISABLED"],
+      ["publish", "SKIPPED", "DISABLED"],
     ]);
     const regime = db
       .prepare(`SELECT state, score, breadth_coverage FROM shadow_regime_daily WHERE run_id = ?`)
@@ -221,7 +235,7 @@ describe("runShadowWorkflow", () => {
       runShadowWorkflow(db, {
         mode: "rebalance",
         invocationId: "inv-2",
-        through: "theses",
+        through: "unknown-stage",
         now: NOW,
       }),
     ).rejects.toThrow("invalid --through");
@@ -455,6 +469,68 @@ describe("runShadowWorkflow", () => {
     const retried = stageRows(db, run.id).filter((s) => s.stage === "candidates");
     expect(retried).toHaveLength(2);
     expect(retried.every((s) => s.status === "OK")).toBe(true);
+    db.close();
+  });
+
+  it("runs review/outcomes and publish digest, isolating dashboard failure", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_PAPER = "1";
+    process.env.CUE_SHADOW_TELEGRAM_DIGEST = "1";
+    process.env.CUE_SHADOW_TELEGRAM_CHAT_ID = "shadow-chat-id";
+    process.env.CUE_SHADOW_PUBLIC_DASHBOARD = "1";
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    const sender = vi.fn(async () => ({ messageId: "77" }));
+    const code = await runShadowWorkflow(db, {
+      mode: "rebalance",
+      invocationId: "inv-1",
+      through: "publish",
+      now: NOW,
+      shadowDigestSender: sender,
+    });
+    expect(code).toBe(0);
+    const run = getRunContextByKey(db, "inv-1")!;
+    const stages = stageRows(db, run.id);
+    expect(stages.find((s) => s.stage === "theses")).toMatchObject({
+      status: "SKIPPED",
+      reason: "DISABLED",
+    });
+    expect(stages.find((s) => s.stage === "review")?.status).toBe("OK");
+    expect(stages.find((s) => s.stage === "outcomes")?.status).toBe("OK");
+    expect(stages.find((s) => s.stage === "publish")).toMatchObject({
+      status: "DEGRADED",
+      reason: "PUBLISH_PARTIAL_FAILURE",
+    });
+    expect(sender).toHaveBeenCalledTimes(1);
+    const delivery = db
+      .prepare(`SELECT status, provider_message_id AS messageId FROM shadow_alert_deliveries`)
+      .get() as { status: string; messageId: string };
+    expect(delivery).toEqual({ status: "SENT", messageId: "77" });
+    const details = JSON.parse(
+      (db.prepare(`SELECT details_json AS d FROM shadow_stage_attempts WHERE run_id = ? AND stage = 'publish'`).get(run.id) as { d: string }).d,
+    ) as { dashboardOk: boolean; digestOk: boolean };
+    expect(details).toMatchObject({ dashboardOk: false, digestOk: true });
+    db.close();
+  });
+
+  it("supports --through outcomes on stop mode without requiring the LLM flag", async () => {
+    process.env.CUE_SHADOW_ENABLED = "1";
+    process.env.CUE_SHADOW_PAPER = "1";
+    const db = openDb();
+    seedQqq(db);
+    setReceipt(db);
+    const code = await runShadowWorkflow(db, {
+      mode: "stop",
+      invocationId: "inv-1",
+      through: "outcomes",
+      now: NOW,
+    });
+    expect(code).toBe(0);
+    const run = getRunContextByKey(db, "inv-1")!;
+    const stages = stageRows(db, run.id);
+    expect(stages.find((s) => s.stage === "outcomes")?.status).toBe("OK");
+    expect(stages.find((s) => s.stage === "publish")).toBeUndefined();
     db.close();
   });
 

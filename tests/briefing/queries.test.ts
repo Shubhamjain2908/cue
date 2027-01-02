@@ -15,6 +15,7 @@ import {
   insertSignal,
 } from "../../src/db/queries.js";
 import { initSchema } from "../../src/db/schema.js";
+import { openShadowDb, seedShadowBriefingFixture } from "../shadow-fixtures.js";
 
 type SqliteConnection = InstanceType<typeof Database>;
 
@@ -372,5 +373,76 @@ describe("live performance queries", () => {
     expect(drop?.trades).toBe(1);
 
     db.close();
+  });
+});
+
+describe("shadow optional dashboard namespace", () => {
+  const savedEnv = { ...process.env };
+  const restore = () => {
+    Object.assign(process.env, savedEnv);
+  };
+
+  it("emits no shadow key when the flag is off", () => {
+    const db = openMemoryDb();
+    seedShadowBriefingFixture(db);
+    const prev = process.env.CUE_SHADOW_PUBLIC_DASHBOARD;
+    delete process.env.CUE_SHADOW_PUBLIC_DASHBOARD;
+    try {
+      const payload = extractDashboardPayloadFromDb(db, "2026-06-18T20:10:00.000Z");
+      expect("shadow" in payload).toBe(false);
+      expect(payload.open_positions).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.CUE_SHADOW_PUBLIC_DASHBOARD;
+      else process.env.CUE_SHADOW_PUBLIC_DASHBOARD = prev;
+      db.close();
+    }
+  });
+
+  it("attaches the shadow briefing when enabled and tables exist", () => {
+    const db = openMemoryDb();
+    seedShadowBriefingFixture(db);
+    process.env.CUE_SHADOW_PUBLIC_DASHBOARD = "1";
+    try {
+      const payload = extractDashboardPayloadFromDb(db, "2026-06-18T20:10:00.000Z");
+      expect(payload.shadow?.sessionDate).toBe("2026-06-18");
+      expect(payload.shadow?.runStatus).toBe("READY");
+      expect(payload.shadow?.candidates).toHaveLength(2);
+    } finally {
+      restore();
+      db.close();
+    }
+  });
+
+  it("keeps the legacy snapshot unchanged when shadow tables are missing or the view fails", () => {
+    const db = openMemoryDb();
+    seedShadowBriefingFixture(db);
+    db.exec(`DROP TABLE shadow_alert_deliveries;`);
+    process.env.CUE_SHADOW_PUBLIC_DASHBOARD = "1";
+    try {
+      const payload = extractDashboardPayloadFromDb(db, "2026-06-18T20:10:00.000Z");
+      expect("shadow" in payload).toBe(false);
+      expect(payload.regime_active).toBe(false);
+      expect(payload.recent_signals).toEqual([]);
+    } finally {
+      restore();
+      db.close();
+    }
+
+    // Optional view failure is isolated: break the shadow tables but keep legacy tables.
+    const db2 = openShadowDb();
+    seedShadowBriefingFixture(db2);
+    db2.exec(`
+      DROP TABLE shadow_candidate_theses;
+      CREATE VIEW shadow_candidate_theses AS SELECT * FROM missing_table;
+    `);
+    process.env.CUE_SHADOW_PUBLIC_DASHBOARD = "1";
+    try {
+      const payload = extractDashboardPayloadFromDb(db2, "2026-06-18T20:10:00.000Z");
+      expect("shadow" in payload).toBe(false);
+      expect(payload.live_performance_summary.closed_trades).toBe(0);
+    } finally {
+      restore();
+      db2.close();
+    }
   });
 });

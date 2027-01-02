@@ -85,7 +85,7 @@ Subcommands (run \`pnpm run cue --help\` or \`pnpm run cue <name> --help\` for f
   execute-stops        Stop-day path: trailing stops, high-water, stop-outs (no rebalance BUYs)
   restamp-entry-fills  Restamp open positions' entry price from signal close to next-bar open
   run-all              Run full pipeline once (subprocess chain, same as scheduled window)
-  shadow:run           Phase 2 shadow run (default off; capture, macro, sec, finra, seal, paper-mark, regime, candidates, paper-allocate)
+  shadow:run           Phase 2 shadow run (default off; capture, macro, sec, finra, seal, paper-mark, regime, candidates, paper-allocate, theses, review, outcomes, publish)
   schedule             Scheduler daemon (Tue–Sat 06:00–06:10 ET stop; Sun rebalance 06:00–06:10 ET)
   healthcheck          Post-pipeline verification + Telegram alert (after morning window)
   doctor               Config + DB + env presence diagnostics
@@ -414,7 +414,7 @@ backtestRolling.action(
 const shadowRun = program
   .command("shadow:run")
   .description(
-    "Phase 2 shadow run (default off): capture, macro, sec, finra, seal, paper-mark, regime, candidates, paper-allocate",
+    "Phase 2 shadow run (default off): capture, macro, sec, finra, seal, paper-mark, regime, candidates, paper-allocate, theses, review, outcomes, publish",
   )
   .requiredOption("--mode <mode>", "rebalance | stop")
   .option("--resume <run-key>", "resume an unsealed or partially completed run")
